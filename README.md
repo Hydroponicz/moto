@@ -72,6 +72,7 @@ bike.teleport -38 52       the starter mud pit (centre -38, 42)
 terrain.view Ruts          colour ruts blue and berms red (also Moisture)
 terrain.wet 4              soak the ground ahead of the bike into mud
 terrain.stamp mudpit       drop a mud pit
+terrain.rut_face 55        build a steep muddy face and run tyres along it (rut check)
 build.infinite_dirt 1      dump without using the stockpile (normally you dig to collect dirt; you start with 200 m³)
 build.hold dump 10         hold a build tool at the cursor for 10 s (dig/dump/flatten/smooth/pack/water)
 spray.test 5               fire every tyre spray emitter for 5 s (check the look while parked)

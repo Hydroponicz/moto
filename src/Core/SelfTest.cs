@@ -376,6 +376,16 @@ public partial class SelfTest : Node
                 float dug2 = terrain.Dig(new Vector3(-38, 0, 42), 1.5f, 0.5f, 0.2f);
                 double vRut1 = terrain.Data.TotalVolume();
                 Check(Math.Abs((vRut0 - vRut1) - dug2) < 0.01 * dug2 + 1e-3, "dig through ruts: volume accounting");
+
+                // Ruts on a berm face steeper than the soil's repose angle stay rut-shaped:
+                // the steep base slope must not drive rut slumping downhill.
+                var (rutSlopeDeep, rutSlopeHigh, rutSlopeVol) = TerrainStamps.RutFace(terrain, new Transform3D(Basis.Identity, new Vector3(88, 0, 102)), 55f, restore: true);
+                Dbg.Log($"  ruts on a 55° muddy face: deepest {rutSlopeDeep * 100:0.0} cm, highest berm {rutSlopeHigh * 100:0.0} cm, volume change {rutSlopeVol * 1000:0.000} L");
+                Check(rutSlopeDeep > 0.03f && rutSlopeDeep < terrain.RutMaxMud + 0.02f && rutSlopeHigh < terrain.RutMaxMud,
+                      "ruts on a steep berm stay rut-shaped");
+                Check(Math.Abs(rutSlopeVol) < 1e-3, "ruts on a steep berm conserve volume");
+                Check(terrain.PuddleAt(1f, -0.1f, Mathf.Cos(Mathf.DegToRad(55f))) == 0f && terrain.PuddleAt(1f, -0.1f, 1f) > 0.99f,
+                      "water pools in flat ruts but runs off steep faces");
                 bike.ResetToSafe();
                 await Wait(1.0);
             }

@@ -212,4 +212,83 @@ public static class TerrainStamps
         Stamp(t, "kicker", At(-55, 20, 90), 1.4f);     // big one, pointing -X
         Stamp(t, "mudpit", At(-38, 49, 0), 1f);         // mud bowl centred at (-38, 42)
     }
+
+    /// <summary>
+    /// Rut test: build a packed, soaked face at <paramref name="slopeDeg"/> to the right of the
+    /// anchor (running along its travel direction), roll a loaded, slightly spinning tyre along it
+    /// in three lanes, and report the deepest rut, highest berm and soil volume change on it
+    /// (the face itself is a free stamp; only the tyre passes count). With
+    /// <paramref name="restore"/> the ground is put back afterwards (self test).
+    /// </summary>
+    public static (float deepest, float highest, double volChange) RutFace(DeformableTerrain t, Transform3D anchor, float slopeDeg, bool restore)
+    {
+        var d = t.Data;
+        Vector3 fwd = -anchor.Basis.Z; fwd.Y = 0;
+        fwd = fwd.LengthSquared() < 1e-4f ? Vector3.Forward : fwd.Normalized();
+        Vector3 right = new(-fwd.Z, 0f, fwd.X);
+        Vector3 start = t.Snap(anchor.Origin);
+        const float Length = 16f, Rise = 3f;
+        float tan = Mathf.Tan(Mathf.DegToRad(Mathf.Clamp(slopeDeg, 5f, 85f)));
+
+        // Grid box around the face (and the roost that lands behind it).
+        Vector3 a = start - fwd * 2f - right * 2f, b = start + fwd * (Length + 2f) + right * (Rise + 6f);
+        var ga = d.ToGrid(a); var gb = d.ToGrid(b);
+        int x0 = Mathf.Max(6, Mathf.FloorToInt(Mathf.Min(ga.X, gb.X))), x1 = Mathf.Min(d.CellsX - 6, Mathf.CeilToInt(Mathf.Max(ga.X, gb.X)));
+        int z0 = Mathf.Max(6, Mathf.FloorToInt(Mathf.Min(ga.Y, gb.Y))), z1 = Mathf.Min(d.CellsZ - 6, Mathf.CeilToInt(Mathf.Max(ga.Y, gb.Y)));
+        if (x0 >= x1 || z0 >= z1) throw new ArgumentException("too close to the plot edge");
+        t.BakeDetail(x0, z0, x1, z1);
+
+        int w = x1 - x0 + 1, h = z1 - z0 + 1;
+        var save = restore ? new (float h, byte c, byte m, byte g)[w * h] : null;
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            int i = d.Index(x, z);
+            if (save != null) save[(z - z0) * w + (x - x0)] = (d.Height[i], d.Compaction[i], d.Moisture[i], d.Grass[i]);
+            Vector3 rel = d.VertexWorld(x, z) - start;
+            float along = rel.Dot(fwd), across = rel.Dot(right);
+            float ends = Smooth(along / 2f) * Smooth((Length - along) / 2f);
+            if (ends <= 0f) continue;
+            float rise = Mathf.Clamp((across - 1f) * tan, 0f, Rise) * (1f - Smooth((across - 1f - Rise / tan - 2f) / 2f));
+            d.Height[i] = Mathf.Max(d.Height[i], start.Y + rise * ends);
+            d.Compaction[i] = 255; d.Moisture[i] = 255; d.Grass[i] = 0;
+        }
+        t.MarkDirty(x0 - 1, z0 - 1, x1 + 1, z1 + 1, true);
+
+        // Tyre passes along the middle of the face.
+        double vol0 = d.TotalVolume();
+        const float dt = 1f / 120f, v = 6f;
+        float mid = 1f + 0.5f * Rise / tan;
+        foreach (float lane in new[] { -0.2f, 0f, 0.2f })
+            for (float s = 4f; s < Length - 4f; s += v * dt)
+            {
+                Vector3 c = start + fwd * s + right * (mid + lane);
+                c.Y = t.HeightAt(c);
+                t.ApplyWheel(c, fwd, 1000f, v, 0.5f, true, dt);
+            }
+        double vol1 = d.TotalVolume();
+
+        float deepest = 0f, highest = 0f;
+        var da = d.ToDetailGrid(d.VertexWorld(x0, z0)); var db = d.ToDetailGrid(d.VertexWorld(x1, z1));
+        for (int dz = Mathf.RoundToInt(da.Y); dz <= Mathf.RoundToInt(db.Y); dz++)
+        for (int dx = Mathf.RoundToInt(da.X); dx <= Mathf.RoundToInt(db.X); dx++)
+        {
+            float o = d.D(dx, dz);
+            deepest = Mathf.Max(deepest, -o);
+            highest = Mathf.Max(highest, o);
+        }
+
+        if (save != null)
+        {
+            t.BakeDetail(x0, z0, x1, z1);
+            for (int z = z0; z <= z1; z++)
+            for (int x = x0; x <= x1; x++)
+            {
+                int i = d.Index(x, z);
+                (d.Height[i], d.Compaction[i], d.Moisture[i], d.Grass[i]) = save[(z - z0) * w + (x - x0)];
+            }
+            t.MarkDirty(x0 - 1, z0 - 1, x1 + 1, z1 + 1, true);
+        }
+        return (deepest, highest, vol1 - vol0);
+    }
 }

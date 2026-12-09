@@ -71,6 +71,7 @@ public partial class DeformableTerrain : Node3D
     public bool ShaderEnabled = true;
     public float PuddleMoisture = 0.6f;   // moisture where puddles start to form
     public float PuddleDepth = 0.035f;    // rut depth (m) for a full puddle
+    public float PuddleMaxSlopeDeg = 12f; // water runs off ground steeper than this (berm and ramp faces)
     public float WetRoughness = 0.7f;
     public float WetDarken = 0.12f;
     public float MudBumps = 0.35f;
@@ -727,10 +728,15 @@ public partial class DeformableTerrain : Node3D
     {
         float oa = Data.D(ax, az), ob = Data.D(bx, bz);
         if (oa == 0f && ob == 0f) return;
-        float diff = (baseA + oa) - (baseB + ob);
-        float ad = Mathf.Abs(diff);
-        if (ad <= maxDiff) return;
-        float move = (ad - maxDiff) * 0.5f * Mathf.Sign(diff);
+        // Only slump the steepness the ruts add. The base slope (a berm or ramp face built and
+        // packed steeper than this soil's repose) is the base layer's business: if it counted
+        // here, every tyre pass would shovel detail downhill, digging stepped holes up the face.
+        float baseDiff = baseA - baseB;
+        float lo = Mathf.Min(-maxDiff, baseDiff), hi = Mathf.Max(maxDiff, baseDiff);
+        float diff = baseDiff + oa - ob;
+        float excess = diff > hi ? diff - hi : diff < lo ? diff - lo : 0f;
+        if (excess == 0f) return;
+        float move = excess * 0.5f;
         Data.DRef(ax, az) -= move;
         Data.DRef(bx, bz) += move;
     }
@@ -856,11 +862,16 @@ public partial class DeformableTerrain : Node3D
     /// How much standing water shows at a point (0..1): wet ground (moisture 0..1) sitting in a rut
     /// (<paramref name="offset"/> m below the base surface). Fed to the shader in UV2.y.
     /// </summary>
-    public float PuddleAt(float moisture, float offset)
+    /// <paramref name="baseUp"/> is the Y of the ground's normal under the rut (1 = flat): water
+    /// runs off slopes steeper than <see cref="PuddleMaxSlopeDeg"/>.
+    public float PuddleAt(float moisture, float offset, float baseUp = 1f)
     {
         float wet = Mathf.SmoothStep(PuddleMoisture, Mathf.Min(1f, PuddleMoisture + 0.25f), moisture);
         float deep = Mathf.SmoothStep(PuddleDepth * 0.6f, PuddleDepth, -offset);
-        return wet * deep;
+        float steepCos = Mathf.Cos(Mathf.DegToRad(PuddleMaxSlopeDeg));
+        float flatCos = Mathf.Cos(Mathf.DegToRad(PuddleMaxSlopeDeg * 0.5f));
+        float flat = Mathf.SmoothStep(steepCos, flatCos, baseUp);
+        return wet * deep * flat;
     }
 
     /// <summary>Most standing water anywhere on the plot's rut layer (debug / tests).</summary>
@@ -879,8 +890,9 @@ public partial class DeformableTerrain : Node3D
                 float o = tile[j * n + k];
                 if (o > -PuddleDepth * 0.6f) continue;
                 int dx = tx * n + k, dz = tz * n + j;
-                float m = Data.SampleLayer(Data.Moisture, Data.DetailVertexXZ(dx, dz));
-                best = Mathf.Max(best, PuddleAt(m, o));
+                Vector3 p = Data.DetailVertexXZ(dx, dz);
+                float m = Data.SampleLayer(Data.Moisture, p);
+                best = Mathf.Max(best, PuddleAt(m, o, Data.SampleNormal(p).Y));
             }
         }
         return best;
@@ -981,6 +993,12 @@ public partial class DeformableTerrain : Node3D
             TerrainStamps.Stamp(this, a[0], Anchor(), a.Length > 1 ? Dbg.ParseFloat(a[1]) : 1f);
         }, this);
 
+        Dbg.Command("terrain.rut_face", "[slope_deg]", "Build a packed, soaked face (default 55°) to the right of the bike / cursor, roll tyres along it and report the ruts.", a =>
+        {
+            var (deep, high, vol) = TerrainStamps.RutFace(this, Anchor(), a.Length > 0 ? Dbg.ParseFloat(a[0]) : 55f, restore: false);
+            Dbg.Log($"rut face: deepest {deep * 100f:0.0} cm, highest berm {high * 100f:0.0} cm, volume change {vol * 1000:0.000} L");
+        }, this);
+
         Dbg.Command("terrain.save", "[name]", "Save the plot to user://tracks/<name>.track", a =>
         {
             string n = a.Length > 0 ? a[0] : "quicksave";
@@ -1063,6 +1081,8 @@ public partial class DeformableTerrain : Node3D
             "Ruts hold water once the ground is at least this wet.", this, persist: true, format: "0.##", category: "Terrain look");
         Dbg.Float("terrain.puddle_depth", "Full puddle at rut depth (m)", () => PuddleDepth, v => { PuddleDepth = v; MarkAllDirty(); }, 0.005f, 0.3f, 0.005f,
             null, this, persist: true, format: "0.###", category: "Terrain look");
+        Dbg.Float("terrain.puddle_max_slope", "Puddles up to slope (deg)", () => PuddleMaxSlopeDeg, v => { PuddleMaxSlopeDeg = v; MarkAllDirty(); }, 1f, 90f, 1f,
+            "Ruts on ground steeper than this don't hold water (it runs off berm and ramp faces).", this, persist: true, format: "0", category: "Terrain look");
         Dbg.Watch("terrain.puddles", () => $"max {MaxPuddle():0.00}", this);
         Dbg.Watch("terrain.ruts", () => $"deepest {DeepestRut() * 100f:0.0} cm  hi-res chunks {HiResChunkCount}", this);
         Dbg.Action("terrain.pack_all", "Pack entire plot", () => { Array.Fill(Data.Compaction, (byte)255); MarkAllDirty(); }, null, this);

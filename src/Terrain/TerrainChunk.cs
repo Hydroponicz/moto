@@ -196,7 +196,8 @@ public partial class TerrainChunk : Node3D
             float ma = Mathf.Lerp(_qm[cz * bvx + cx], _qm[cz * bvx + cx + 1], fx);
             float mb = Mathf.Lerp(_qm[(cz + 1) * bvx + cx], _qm[(cz + 1) * bvx + cx + 1], fx);
             float m = Mathf.Lerp(ma, mb, fz);
-            _huv2[li] = new Vector2(m, _owner.PuddleAt(m, off));
+            float puddle = m > _owner.PuddleMoisture && off < 0f ? _owner.PuddleAt(m, off, _d.SampleNormal(new Vector3(wx, 0f, wz)).Y) : 0f;
+            _huv2[li] = new Vector2(m, puddle);
         }
 
         var arrays = new Godot.Collections.Array();
