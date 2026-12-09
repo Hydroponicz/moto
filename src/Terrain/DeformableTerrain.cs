@@ -6,7 +6,7 @@ using Moto.DebugTools;
 
 namespace Moto.Terrain;
 
-public enum TerrainView { Normal, Compaction, Grip, Contours, Slope, Grass }
+public enum TerrainView { Normal, Compaction, Grip, Contours, Slope, Grass, Moisture, Ruts }
 
 /// <summary>
 /// Runtime-deformable heightfield terrain for the player's track plot.
@@ -47,8 +47,25 @@ public partial class DeformableTerrain : Node3D
     public bool WheelCompaction = true;
     public float CompactRate = 0.6f;
     public float GrassWearRate = 0.35f;
-    public bool RutsEnabled = false;
-    public float RutRate = 0.004f;
+    public float MudGrip = 0.6f;
+
+    // Tyre deformation (ruts, berms, roost) on the fine detail layer (cvars)
+    public bool DeformEnabled = true;
+    public float SinkLoose = 0.045f;      // m a 1000 N tyre sinks per pass into loose dry dirt
+    public float SinkPacked = 0.002f;     // ... into hard-packed dirt
+    public float SinkMud = 0.14f;         // ... into saturated mud
+    public float RutMaxLoose = 0.10f;     // deepest rut (m) in loose dry dirt
+    public float RutMaxPacked = 0.015f;
+    public float RutMaxMud = 0.30f;
+    public float TyreHalfWidth = 0.14f;   // half width of the pressed strip (tyre + sidewall bulge)
+    public float ContactHalfLength = 0.15f;
+    public float BermWidth = 0.2f;        // displaced soil piles up in this band beside the rut
+    public float SpinDig = 0.6f;          // how much wheelspin digs compared to rolling
+    public float SettleSpeed = 0.15f;     // m/s equivalent: a parked tyre slowly sinks into soft ground
+    public float RoostPerSlip = 0.06f;    // share of displaced soil thrown back per m/s of wheelspin
+    public float RoostMax = 0.7f;
+    public float MudReposeDeg = 40f;      // rut walls in mud slump to this angle
+    public float DetailViewDistance = 50f;
 
     public TerrainView View = TerrainView.Normal;
     public TerrainData Data { get; private set; }
@@ -56,7 +73,8 @@ public partial class DeformableTerrain : Node3D
     // ------------------------------------------------------------------ internals
     private TerrainChunk[] _chunks;
     private int _chunksX, _chunksZ;
-    private bool[] _meshDirty, _colDirty, _lazyMeshDirty, _lazyColDirty;
+    private bool[] _meshDirty, _colDirty, _lazyMeshDirty, _lazyColDirty, _wantHiRes;
+    private ushort[] _quadDirty, _lazyQuadDirty; // which detail tiles of a hi-res chunk need redrawing
     private double _lazyTimer;
     private StandardMaterial3D _texturedMat, _debugMat;
     private readonly Random _rng = new();
@@ -127,6 +145,9 @@ public partial class DeformableTerrain : Node3D
         _colDirty = new bool[_chunks.Length];
         _lazyMeshDirty = new bool[_chunks.Length];
         _lazyColDirty = new bool[_chunks.Length];
+        _wantHiRes = new bool[_chunks.Length];
+        _quadDirty = new ushort[_chunks.Length];
+        _lazyQuadDirty = new ushort[_chunks.Length];
         for (int cz = 0; cz < _chunksZ; cz++)
         for (int cx = 0; cx < _chunksX; cx++)
         {
@@ -146,6 +167,7 @@ public partial class DeformableTerrain : Node3D
     public override void _Process(double delta)
     {
         if (_slumpActive && SlumpEnabled) RunSlump(delta);
+        UpdateDetailLod();
 
         _lazyTimer -= delta;
         bool flushLazy = _lazyTimer <= 0;
@@ -161,7 +183,13 @@ public partial class DeformableTerrain : Node3D
         {
             bool mesh = _meshDirty[i] || (includeLazy && _lazyMeshDirty[i]);
             bool col = _colDirty[i] || (includeLazy && _lazyColDirty[i]);
-            if (mesh) _chunks[i].RebuildMesh();
+            if (mesh)
+            {
+                ushort mask = (ushort)(_quadDirty[i] | (includeLazy ? _lazyQuadDirty[i] : 0));
+                _chunks[i].RebuildMesh(_wantHiRes[i], mask);
+                _quadDirty[i] = 0;
+                if (includeLazy) _lazyQuadDirty[i] = 0;
+            }
             if (col) _chunks[i].RebuildCollision();
             if (mesh || col) n++;
             _meshDirty[i] = _colDirty[i] = false;
@@ -169,6 +197,30 @@ public partial class DeformableTerrain : Node3D
         }
         if (n > 0) { LastRebuildMs = sw.Elapsed.TotalMilliseconds; LastRebuiltChunks = n; }
     }
+
+    /// <summary>Chunks with tyre detail near the camera render at detail resolution (10 cm).</summary>
+    private void UpdateDetailLod()
+    {
+        var cam = GetViewport()?.GetCamera3D();
+        Vector3 cp = cam?.GlobalPosition ?? Vector3.Zero;
+        bool tilesMatch = ChunkCells == TerrainData.DetailTileBase;
+        float half = ChunkCells * CellSize * 0.5f;
+        for (int cz = 0; cz < _chunksZ; cz++)
+        for (int cx = 0; cx < _chunksX; cx++)
+        {
+            int i = cz * _chunksX + cx;
+            bool want = false;
+            if (tilesMatch && Data.TileHasDetail(cx, cz))
+            {
+                float mx = Data.Origin.X + (cx * ChunkCells) * CellSize + half, mz = Data.Origin.Z + (cz * ChunkCells) * CellSize + half;
+                float dx = Mathf.Max(0f, Mathf.Abs(cp.X - mx) - half), dz = Mathf.Max(0f, Mathf.Abs(cp.Z - mz) - half);
+                want = dx * dx + dz * dz < DetailViewDistance * DetailViewDistance;
+            }
+            if (want != _wantHiRes[i]) { _wantHiRes[i] = want; _meshDirty[i] = true; _quadDirty[i] = TerrainChunk.AllQuads; }
+        }
+    }
+
+    public int HiResChunkCount => _wantHiRes.Count(b => b);
 
     /// <summary>Mark vertex range [x0..x1]×[z0..z1] dirty. Lazy = batched at ~8 Hz (tyre effects).</summary>
     public void MarkDirty(int x0, int z0, int x1, int z1, bool collision, bool lazy = false)
@@ -178,33 +230,42 @@ public partial class DeformableTerrain : Node3D
         int cz0 = Math.Clamp((z0 - 1) / ChunkCells, 0, _chunksZ - 1);
         int cx1 = Math.Clamp((x1 + 1) / ChunkCells, 0, _chunksX - 1);
         int cz1 = Math.Clamp((z1 + 1) / ChunkCells, 0, _chunksZ - 1);
+        int qc = ChunkCells / TerrainChunk.Quads;
         for (int cz = cz0; cz <= cz1; cz++)
         for (int cx = cx0; cx <= cx1; cx++)
         {
             int i = cz * _chunksX + cx;
-            if (lazy) { _lazyMeshDirty[i] = true; _lazyColDirty[i] |= collision; }
-            else { _meshDirty[i] = true; _colDirty[i] |= collision; }
+            // Detail tiles of this chunk touched by [x0-1..x1+1] (normals and colours read neighbours).
+            int lx0 = Math.Clamp((x0 - 1 - cx * ChunkCells) / qc, 0, TerrainChunk.Quads - 1), lx1 = Math.Clamp((x1 + 1 - cx * ChunkCells) / qc, 0, TerrainChunk.Quads - 1);
+            int lz0 = Math.Clamp((z0 - 1 - cz * ChunkCells) / qc, 0, TerrainChunk.Quads - 1), lz1 = Math.Clamp((z1 + 1 - cz * ChunkCells) / qc, 0, TerrainChunk.Quads - 1);
+            ushort mask = 0;
+            for (int qz = lz0; qz <= lz1; qz++)
+            for (int qx = lx0; qx <= lx1; qx++) mask |= (ushort)(1 << (qz * TerrainChunk.Quads + qx));
+            if (lazy) { _lazyMeshDirty[i] = true; _lazyColDirty[i] |= collision; _lazyQuadDirty[i] |= mask; }
+            else { _meshDirty[i] = true; _colDirty[i] |= collision; _quadDirty[i] |= mask; }
         }
     }
 
     public void MarkAllDirty()
     {
-        for (int i = 0; i < _chunks.Length; i++) _meshDirty[i] = _colDirty[i] = true;
+        for (int i = 0; i < _chunks.Length; i++) { _meshDirty[i] = _colDirty[i] = true; _quadDirty[i] = TerrainChunk.AllQuads; }
     }
 
     // ================================================================== queries
 
-    public float HeightAt(Vector3 world) => Data.SampleHeight(world);
+    /// <summary>Surface height including ruts and berms.</summary>
+    public float HeightAt(Vector3 world) => Data.SampleSurface(world.X, world.Z);
     public Vector3 NormalAt(Vector3 world) => Data.SampleNormal(world);
-    public Vector3 Snap(Vector3 world) => new(world.X, Data.SampleHeight(world), world.Z);
+    public Vector3 Snap(Vector3 world) => new(world.X, HeightAt(world), world.Z);
 
     /// <summary>Surface grip multiplier at a point (1 = nominal).</summary>
     public float GripAt(Vector3 world)
     {
         float c = Data.SampleLayer(Data.Compaction, world);
         float g = Data.SampleLayer(Data.Grass, world);
+        float m = Data.SampleLayer(Data.Moisture, world);
         float dirt = Mathf.Lerp(LooseGrip, PackedGrip, c);
-        return Mathf.Lerp(dirt, GrassGrip, g);
+        return Mathf.Lerp(Mathf.Lerp(dirt, GrassGrip, g), MudGrip, m);
     }
 
     /// <summary>Analytic ray vs heightfield (no physics needed; works while paused).</summary>
@@ -214,12 +275,12 @@ public partial class DeformableTerrain : Node3D
         dir = dir.Normalized();
         float step = CellSize * 0.5f;
         float prevT = 0f;
-        bool prevAbove = from.Y >= Data.SampleHeight(from);
+        bool prevAbove = from.Y >= HeightAt(from);
         for (float t = step; t <= maxDist; t += step)
         {
             Vector3 p = from + dir * t;
             if (!Data.Contains(p)) { prevT = t; continue; }
-            bool above = p.Y >= Data.SampleHeight(p);
+            bool above = p.Y >= HeightAt(p);
             if (prevAbove && !above)
             {
                 float a = prevT, b = t;
@@ -227,7 +288,7 @@ public partial class DeformableTerrain : Node3D
                 {
                     float m = (a + b) * 0.5f;
                     Vector3 q = from + dir * m;
-                    if (q.Y >= Data.SampleHeight(q)) a = m; else b = m;
+                    if (q.Y >= HeightAt(q)) a = m; else b = m;
                 }
                 hit = from + dir * b;
                 return true;
@@ -263,6 +324,7 @@ public partial class DeformableTerrain : Node3D
     public float Dig(Vector3 center, float radius, float rate, float dt, float hardness = 0.35f)
     {
         if (!BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return 0;
+        BakeDetail(x0, z0, x1, z1);
         double removed = 0;
         for (int z = z0; z <= z1; z++)
         for (int x = x0; x <= x1; x++)
@@ -287,6 +349,7 @@ public partial class DeformableTerrain : Node3D
     public float Dump(Vector3 center, float radius, float rate, float dt, float available, float hardness = 0.35f)
     {
         if (available <= 0 || !BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return 0;
+        BakeDetail(x0, z0, x1, z1);
         // First pass: how much would we add?
         double want = 0;
         for (int z = z0; z <= z1; z++)
@@ -322,6 +385,7 @@ public partial class DeformableTerrain : Node3D
     public float Flatten(Vector3 center, float radius, float target, float rate, float dt, float available, float hardness = 0.5f)
     {
         if (!BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return 0;
+        BakeDetail(x0, z0, x1, z1);
         double net = 0;
         double budget = available / Data.CellArea;
         for (int z = z0; z <= z1; z++)
@@ -355,6 +419,7 @@ public partial class DeformableTerrain : Node3D
     public void Smooth(Vector3 center, float radius, float strength, float dt, float hardness = 0.3f)
     {
         if (!BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return;
+        BakeDetail(x0, z0, x1, z1);
         int w = x1 - x0 + 1, hgt = z1 - z0 + 1;
         var tmp = new float[w * hgt];
         double before = 0, after = 0;
@@ -383,6 +448,7 @@ public partial class DeformableTerrain : Node3D
     public void Pack(Vector3 center, float radius, float strength, float dt)
     {
         if (!BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return;
+        BakeDetail(x0, z0, x1, z1);
         for (int z = z0; z <= z1; z++)
         for (int x = x0; x <= x1; x++)
         {
@@ -472,38 +538,215 @@ public partial class DeformableTerrain : Node3D
 
     // ================================================================== tyre interaction
 
-    /// <summary>Called by wheels every physics tick while in contact.</summary>
-    public void ApplyWheel(Vector3 contact, float loadN, float slipSpeed, float dt)
+    /// <summary>What the soil under a tyre is doing, fed back into the bike's tyre model.</summary>
+    public struct SoilContact
     {
-        if (!WheelCompaction && !RutsEnabled) return;
+        public float Sink;      // m the tyre is pressing in on this pass (drives rolling resistance)
+        public float Moisture;  // 0..1
+    }
+
+    /// <summary>Bake tyre detail into the base heights (exact) before a brush or stamp changes them.</summary>
+    public void BakeDetail(int x0, int z0, int x1, int z1)
+    {
+        if (Data.BakeDetail(x0 - 1, z0 - 1, x1 + 1, z1 + 1)) MarkDirty(x0 - 2, z0 - 2, x1 + 2, z1 + 2, true);
+    }
+
+    private readonly System.Collections.Generic.List<(int dx, int dz, float w)> _foot = new(), _berm = new(), _splat = new();
+
+    /// <summary>
+    /// Called by each wheel every physics tick while in contact. Packs the soil and wears grass
+    /// (base layers), and presses a rut into the fine detail layer: the tyre sinks by an amount
+    /// set by the soil (loose/packed/mud) and load, the displaced soil piles up as berms beside the
+    /// rut, and wheelspin throws some of it back as roost. Volume is conserved exactly.
+    /// </summary>
+    public SoilContact ApplyWheel(Vector3 contact, Vector3 heading, float loadN, float vLong, float slipSpeed, bool driven, float dt)
+    {
+        var r = new SoilContact();
         var g = Data.ToGrid(contact);
         int x = Mathf.RoundToInt(g.X), z = Mathf.RoundToInt(g.Y);
-        if (!Data.InBounds(x, z)) return;
+        if (!Data.InBounds(x, z)) return r;
         int i = Data.Index(x, z);
         float load = loadN / 1000f;
-        float c = Data.Compaction[i] / 255f;
-        bool heights = false;
+        float c = Data.SampleLayer(Data.Compaction, contact);
+        float m = Data.SampleLayer(Data.Moisture, contact);
+        float gr = Data.SampleLayer(Data.Grass, contact);
+        r.Moisture = m;
 
         if (WheelCompaction)
         {
-            int dc = StochasticRound(CompactRate * load * dt * (1f - c) * 255f);
+            // Mud squishes rather than packs.
+            int dc = StochasticRound(CompactRate * load * dt * (1f - c) * (1f - 0.85f * m) * 255f);
             if (dc > 0) Data.Compaction[i] = (byte)Math.Min(255, Data.Compaction[i] + dc);
-            int dg = StochasticRound(GrassWearRate * (0.3f + slipSpeed) * load * dt * 255f);
+            int dg = StochasticRound(GrassWearRate * (0.3f + slipSpeed) * (1f + 2f * m) * load * dt * 255f);
             if (dg > 0) Data.Grass[i] = (byte)Math.Max(0, Data.Grass[i] - dg);
+            MarkDirty(x, z, x, z, false, lazy: true);
         }
-        if (RutsEnabled)
+
+        // Stay clear of the plot edge so berms and roost always land inside it.
+        int margin = 6;
+        if (!DeformEnabled || load < 0.01f || x < margin || z < margin || x > Data.CellsX - margin || z > Data.CellsZ - margin) return r;
+
+        float soft = Mathf.Lerp(Mathf.Lerp(SinkLoose, SinkPacked, c), SinkMud, m) * (1f - 0.75f * gr * (1f - m));
+        float maxDepth = Mathf.Lerp(Mathf.Lerp(RutMaxLoose, RutMaxPacked, c), RutMaxMud, m);
+        float passSink = soft * load;
+        // A tyre covers a point for ContactLength/|v|; wheelspin keeps digging; parked tyres settle.
+        float rate = passSink * (Mathf.Abs(vLong) + SpinDig * slipSpeed + SettleSpeed) / (2f * ContactHalfLength);
+
+        Vector3 hf = new(heading.X, 0f, heading.Z);
+        hf = hf.LengthSquared() < 1e-4f ? Vector3.Forward : hf.Normalized();
+        Vector3 sf = new(-hf.Z, 0f, hf.X);
+        float dcs = Data.DetailCellSize;
+        var gd = Data.ToDetailGrid(contact);
+        int cdx = Mathf.RoundToInt(gd.X), cdz = Mathf.RoundToInt(gd.Y);
+        float reach = TyreHalfWidth + BermWidth + ContactHalfLength;
+        int rc = Mathf.CeilToInt(reach / dcs);
+
+        _foot.Clear(); _berm.Clear();
+        float bermSum = 0f, removed = 0f;
+        float centreRoom = 0f;
+        for (int dz = cdz - rc; dz <= cdz + rc; dz++)
+        for (int dx = cdx - rc; dx <= cdx + rc; dx++)
         {
-            float dh = RutRate * load * dt * (1f - c) * (1f + slipSpeed * 0.5f);
-            if (dh > 1e-6f && Data.Height[i] - dh > Data.Bedrock)
+            Vector3 rel = Data.DetailVertexXZ(dx, dz) - new Vector3(contact.X, 0f, contact.Z);
+            float l = Mathf.Abs(rel.Dot(sf)), sl = Mathf.Abs(rel.Dot(hf));
+            if (sl > ContactHalfLength + 0.1f) continue;
+            if (l < TyreHalfWidth && sl < ContactHalfLength)
             {
-                Data.Height[i] -= dh;
-                // Push the displaced dirt to the sides of the rut a little.
-                if (x > 0) Data.Height[i - 1] += dh * 0.25f;
-                if (x < Data.CellsX) Data.Height[i + 1] += dh * 0.25f;
-                heights = true;
+                float wl = 1f - (l / TyreHalfWidth) * (l / TyreHalfWidth);
+                float ws = 1f - (sl / ContactHalfLength) * (sl / ContactHalfLength);
+                _foot.Add((dx, dz, wl * ws));
+            }
+            else if (l >= TyreHalfWidth && l < TyreHalfWidth + BermWidth)
+            {
+                float u = (l - TyreHalfWidth) / BermWidth;     // 0 at the rut edge .. 1 outside
+                float w = (1f - Mathf.Abs(u * 2f - 1f)) * (1f - Mathf.Clamp((sl - ContactHalfLength) / 0.1f, 0f, 1f));
+                if (w > 0f) { _berm.Add((dx, dz, w)); bermSum += w; }
             }
         }
-        MarkDirty(x, z, x, z, heights, lazy: true);
+        if (_foot.Count == 0 || bermSum <= 0f) return r;
+
+        foreach (var (dx, dz, w) in _foot)
+        {
+            ref float o = ref Data.DRef(dx, dz);
+            float baseH = Data.SampleHeight(Data.Origin.X + dx * dcs, Data.Origin.Z + dz * dcs);
+            float floor = Mathf.Max(-maxDepth, Data.Bedrock + 0.01f - baseH);
+            float room = Mathf.Max(0f, o - floor);
+            if (w > 0.8f) centreRoom = Mathf.Max(centreRoom, room);
+            float d = Mathf.Min(rate * dt * w, room);
+            o -= d;
+            removed += d;
+        }
+        r.Sink = Mathf.Min(passSink, centreRoom);
+        if (removed <= 0f) return r;
+
+        // Roost: a spinning rear tyre throws part of the soil back.
+        float roost = driven ? Mathf.Clamp(slipSpeed * RoostPerSlip, 0f, RoostMax) : 0f;
+        float roostVol = 0f;
+        if (roost > 0f)
+        {
+            float dist = 0.6f + (float)_rng.NextDouble() * (1.2f + slipSpeed * 0.08f);
+            float lat = ((float)_rng.NextDouble() - 0.5f) * 0.8f;
+            Vector3 p = contact - hf * dist + sf * lat;
+            if (Splat(p, 0.18f))
+            {
+                roostVol = removed * roost;
+                float sum = 0f;
+                foreach (var e in _splat) sum += e.w;
+                foreach (var (dx, dz, w) in _splat) Data.DRef(dx, dz) += roostVol * w / sum;
+                MarkDetailDirty(p, 0.3f);
+            }
+        }
+        float bermVol = removed - roostVol;
+        foreach (var (dx, dz, w) in _berm) Data.DRef(dx, dz) += bermVol * w / bermSum;
+
+        RelaxDetail(cdx - rc - 1, cdz - rc - 1, cdx + rc + 1, cdz + rc + 1, c, m);
+        MarkDetailDirty(contact, reach + 0.2f);
+        return r;
+    }
+
+    /// <summary>Collect a round splat of detail vertices (weights) around p into _splat. False if outside the safe area.</summary>
+    private bool Splat(Vector3 p, float radius)
+    {
+        _splat.Clear();
+        var g = Data.ToGrid(p);
+        if (g.X < 6 || g.Y < 6 || g.X > Data.CellsX - 6 || g.Y > Data.CellsZ - 6) return false;
+        var gd = Data.ToDetailGrid(p);
+        int rc = Mathf.CeilToInt(radius / Data.DetailCellSize);
+        int cx = Mathf.RoundToInt(gd.X), cz = Mathf.RoundToInt(gd.Y);
+        for (int dz = cz - rc; dz <= cz + rc; dz++)
+        for (int dx = cx - rc; dx <= cx + rc; dx++)
+        {
+            float d = (Data.DetailVertexXZ(dx, dz) - new Vector3(p.X, 0, p.Z)).Length() / radius;
+            if (d < 1f) _splat.Add((dx, dz, 1f - d * d));
+        }
+        return _splat.Count > 0;
+    }
+
+    private float[] _relaxBase = new float[0];
+
+    /// <summary>Slump rut walls and berms in a detail-vertex rectangle (moves offsets between neighbours: volume-neutral).</summary>
+    private void RelaxDetail(int dx0, int dz0, int dx1, int dz1, float compaction, float moisture)
+    {
+        int w = dx1 - dx0 + 1, h = dz1 - dz0 + 1;
+        if (_relaxBase.Length < w * h) _relaxBase = new float[w * h];
+        float dcs = Data.DetailCellSize;
+        for (int dz = dz0; dz <= dz1; dz++)
+        for (int dx = dx0; dx <= dx1; dx++)
+            _relaxBase[(dz - dz0) * w + (dx - dx0)] = Data.SampleHeight(Data.Origin.X + dx * dcs, Data.Origin.Z + dz * dcs);
+        float repose = Mathf.Lerp(Mathf.Lerp(LooseReposeDeg, PackedReposeDeg, compaction), MudReposeDeg, moisture);
+        float maxDiff = Mathf.Tan(Mathf.DegToRad(repose)) * dcs;
+        for (int it = 0; it < 2; it++)
+        for (int dz = dz0; dz <= dz1; dz++)
+        for (int dx = dx0; dx <= dx1; dx++)
+        {
+            int a = (dz - dz0) * w + (dx - dx0);
+            if (dx < dx1) RelaxPair(dx, dz, dx + 1, dz, _relaxBase[a], _relaxBase[a + 1], maxDiff);
+            if (dz < dz1) RelaxPair(dx, dz, dx, dz + 1, _relaxBase[a], _relaxBase[a + w], maxDiff);
+        }
+    }
+
+    private void RelaxPair(int ax, int az, int bx, int bz, float baseA, float baseB, float maxDiff)
+    {
+        float oa = Data.D(ax, az), ob = Data.D(bx, bz);
+        if (oa == 0f && ob == 0f) return;
+        float diff = (baseA + oa) - (baseB + ob);
+        float ad = Mathf.Abs(diff);
+        if (ad <= maxDiff) return;
+        float move = (ad - maxDiff) * 0.5f * Mathf.Sign(diff);
+        Data.DRef(ax, az) -= move;
+        Data.DRef(bx, bz) += move;
+    }
+
+    private void MarkDetailDirty(Vector3 p, float radius)
+    {
+        var g = Data.ToGrid(p);
+        float rc = radius / CellSize + 1f;
+        MarkDirty(Mathf.FloorToInt(g.X - rc), Mathf.FloorToInt(g.Y - rc), Mathf.CeilToInt(g.X + rc), Mathf.CeilToInt(g.Y + rc), false, lazy: true);
+    }
+
+    /// <summary>Wet (rate > 0) or dry (rate < 0) the soil. Water isn't soil: no volume change.</summary>
+    public void Wet(Vector3 center, float radius, float rate, float dt)
+    {
+        if (!BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return;
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 p = Data.VertexWorld(x, z);
+            float f = Falloff(new Vector2(p.X - center.X, p.Z - center.Z).Length(), radius, 0.4f);
+            if (f <= 0) continue;
+            int i = Data.Index(x, z);
+            Data.Moisture[i] = (byte)Mathf.Clamp(Data.Moisture[i] + StochasticRound(Mathf.Abs(rate) * dt * f * 255f) * Mathf.Sign(rate), 0, 255);
+        }
+        MarkDirty(x0, z0, x1, z1, false);
+    }
+
+    /// <summary>Deepest rut (m, positive) in the detail tiles, for tests and the watch HUD.</summary>
+    public float DeepestRut()
+    {
+        float min = 0f;
+        foreach (var t in Data.DetailTiles)
+            if (t != null) foreach (float o in t) min = Mathf.Min(min, o);
+        return -min;
     }
 
     private int StochasticRound(float v)
@@ -517,6 +760,7 @@ public partial class DeformableTerrain : Node3D
     private static readonly Color LooseCol = new(0.58f, 0.42f, 0.28f);
     private static readonly Color PackedCol = new(0.36f, 0.26f, 0.18f);
     private static readonly Color GrassCol = new(0.30f, 0.45f, 0.17f);
+    private static readonly Color MudCol = new(0.20f, 0.14f, 0.09f);
 
     public Color VertexColor(int i, int x, int z)
     {
@@ -548,12 +792,34 @@ public partial class DeformableTerrain : Node3D
             }
             case TerrainView.Grass:
                 return new Color(1 - g, g, 0.1f);
+            case TerrainView.Moisture:
+            {
+                float m = Data.Moisture[i] / 255f;
+                return new Color(0.85f - 0.75f * m, 0.8f - 0.5f * m, 0.4f + 0.6f * m);
+            }
+            case TerrainView.Ruts:
+                return new Color(0.55f, 0.55f, 0.55f);
             default:
             {
-                var dirt = LooseCol.Lerp(PackedCol, c);
-                return dirt.Lerp(GrassCol, g * 0.95f);
+                float m = Data.Moisture[i] / 255f;
+                var dirt = LooseCol.Lerp(PackedCol, c).Lerp(MudCol, m * 0.85f);
+                return dirt.Lerp(GrassCol, g * 0.95f * (1f - 0.6f * m));
             }
         }
+    }
+
+    /// <summary>Colour of a detail-resolution vertex: base colour shaded by the rut/berm offset.</summary>
+    public Color DetailColor(Color baseCol, float offset)
+    {
+        if (View == TerrainView.Ruts)
+        {
+            float t = Mathf.Clamp(offset / 0.15f, -1f, 1f);
+            return t < 0 ? new Color(0.55f + 0.45f * t, 0.55f + 0.2f * t, 0.55f - 0.45f * t) : new Color(0.55f + 0.45f * t, 0.55f - 0.2f * t, 0.55f - 0.45f * t);
+        }
+        if (View != TerrainView.Normal) return baseCol;
+        // Pressed ruts are darker (smoothed, wet); thrown-up berms show fresh, lighter dirt.
+        if (offset < 0f) return baseCol.Darkened(Mathf.Clamp(-offset * 3f, 0f, 0.35f));
+        return baseCol.Lerp(LooseCol, Mathf.Clamp(offset * 6f, 0f, 0.5f));
     }
 
     /// <summary>0 = red, 0.5 = yellow, 1 = green.</summary>
@@ -622,6 +888,7 @@ public partial class DeformableTerrain : Node3D
         {
             float h = a.Length > 0 ? Dbg.ParseFloat(a[0]) : BaseHeight;
             Array.Fill(Data.Height, h);
+            Data.ClearAllDetail();
             MarkAllDirty();
         }, this, trainer: true, label: "Flatten everything");
 
@@ -674,8 +941,37 @@ public partial class DeformableTerrain : Node3D
         Dbg.Bool("terrain.wheel_compaction", "Tyres pack & wear", () => WheelCompaction, v => WheelCompaction = v, "Riding packs loose dirt and wears grass into a line.", this, persist: true);
         Dbg.Float("terrain.compact_rate", "Tyre compaction rate", () => CompactRate, v => CompactRate = v, 0, 5, 0.05f, null, this, persist: true);
         Dbg.Float("terrain.grass_wear", "Tyre grass wear rate", () => GrassWearRate, v => GrassWearRate = v, 0, 5, 0.05f, null, this, persist: true);
-        Dbg.Bool("terrain.ruts", "Ruts", () => RutsEnabled, v => RutsEnabled = v, "Tyres slowly dig ruts into loose soil (experimental).", this, persist: true);
-        Dbg.Float("terrain.rut_rate", "Rut depth rate", () => RutRate, v => RutRate = v, 0, 0.05f, 0.001f, null, this, persist: true, format: "0.0000");
+        Dbg.Bool("terrain.deform", "Tyre ruts", () => DeformEnabled, v => DeformEnabled = v, "Tyres press ruts into soft ground, push up berms and throw roost (10 cm detail layer).", this, persist: true);
+        void Soil(string n, string label, Func<float> g, Action<float> st, float min, float max, float step, string help = null)
+            => Dbg.Float("terrain." + n, label, g, st, min, max, step, help, this, persist: true, format: "0.###", category: "Terrain soil");
+        Soil("sink_loose", "Sink: loose dirt (m)", () => SinkLoose, v => SinkLoose = v, 0, 0.3f, 0.005f, "How far a 1000 N tyre sinks per pass.");
+        Soil("sink_packed", "Sink: packed dirt (m)", () => SinkPacked, v => SinkPacked = v, 0, 0.1f, 0.001f);
+        Soil("sink_mud", "Sink: mud (m)", () => SinkMud, v => SinkMud = v, 0, 0.5f, 0.005f);
+        Soil("rut_max_loose", "Max rut: loose (m)", () => RutMaxLoose, v => RutMaxLoose = v, 0, 0.5f, 0.01f);
+        Soil("rut_max_packed", "Max rut: packed (m)", () => RutMaxPacked, v => RutMaxPacked = v, 0, 0.2f, 0.005f);
+        Soil("rut_max_mud", "Max rut: mud (m)", () => RutMaxMud, v => RutMaxMud = v, 0, 0.5f, 0.01f, "Keep under ~0.4 or the bike bottoms out.");
+        Soil("tyre_half_width", "Rut half width (m)", () => TyreHalfWidth, v => TyreHalfWidth = v, 0.05f, 0.4f, 0.01f);
+        Soil("berm_width", "Rut berm width (m)", () => BermWidth, v => BermWidth = v, 0.05f, 0.6f, 0.01f);
+        Soil("spin_dig", "Wheelspin dig", () => SpinDig, v => SpinDig = v, 0, 5, 0.05f, "How hard a spinning tyre digs compared to rolling.");
+        Soil("settle_speed", "Parked settle", () => SettleSpeed, v => SettleSpeed = v, 0, 2, 0.05f, "A stopped tyre slowly sinks into soft ground.");
+        Soil("roost_per_slip", "Roost per slip", () => RoostPerSlip, v => RoostPerSlip = v, 0, 0.5f, 0.01f, "Share of dug soil thrown back per m/s of wheelspin.");
+        Soil("roost_max", "Roost max share", () => RoostMax, v => RoostMax = v, 0, 1, 0.05f);
+        Soil("mud_repose", "Mud rut wall angle", () => MudReposeDeg, v => MudReposeDeg = v, 5, 85, 1);
+        Soil("grip_mud", "Grip: mud", () => MudGrip, v => MudGrip = v, 0.1f, 2f, 0.05f);
+        Soil("detail_view_distance", "Rut render distance (m)", () => DetailViewDistance, v => DetailViewDistance = v, 0, 300, 5, "Chunks with ruts closer than this render at 10 cm resolution.");
+        Dbg.Action("terrain.bake_ruts", "Bake ruts into terrain", () => { Data.BakeDetail(0, 0, Data.CellsX, Data.CellsZ); MarkAllDirty(); },
+            "Move all rut/berm detail into the 0.5 m terrain (volume kept; fine shape lost).", this);
+        Dbg.Command("terrain.wet", "[radius] [amount 0..1]", "Soak the ground at the build cursor / ahead of the bike (mud).", a =>
+        {
+            float rad = a.Length > 0 ? Dbg.ParseFloat(a[0]) : 4f, amt = a.Length > 1 ? Dbg.ParseFloat(a[1]) : 1f;
+            Wet(Anchor().Origin, rad, amt, 1f);
+        }, this, trainer: true, label: "Soak ground here (mud)");
+        Dbg.Command("terrain.wet_all", "<0..1>", "Set moisture everywhere (0 = dry, 1 = mud).", a =>
+        {
+            Array.Fill(Data.Moisture, (byte)Mathf.Clamp(Dbg.ParseFloat(a[0]) * 255f, 0, 255)); MarkAllDirty();
+        }, this);
+        Dbg.Action("terrain.dry_all", "Dry the whole plot", () => { Array.Fill(Data.Moisture, (byte)0); MarkAllDirty(); }, null, this);
+        Dbg.Watch("terrain.ruts", () => $"deepest {DeepestRut() * 100f:0.0} cm  hi-res chunks {HiResChunkCount}", this);
         Dbg.Action("terrain.pack_all", "Pack entire plot", () => { Array.Fill(Data.Compaction, (byte)255); MarkAllDirty(); }, null, this);
         Dbg.Action("terrain.loosen_all", "Loosen entire plot", () => { Array.Fill(Data.Compaction, FreshCompaction); MarkAllDirty(); }, null, this);
         Dbg.Action("terrain.regrow_grass", "Regrow all grass", () => { Array.Fill(Data.Grass, (byte)255); MarkAllDirty(); }, null, this);

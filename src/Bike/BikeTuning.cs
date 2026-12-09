@@ -95,6 +95,8 @@ public sealed class BikeTuning
     public float AirRollAssist = 0.35f;    // 0..1 how much the auto-balance works in the air
     public float AirStickOverride = 0f;    // 0..1 how much stick input switches the air assist off (1 = full manual flips)
     public float AirHoldDamp = 0f;         // 1/s pitch damping with the stick released (stops rotation)
+    public float AirFlipRateDeg = 0f;      // > 0: full stick = this spin rate (°/s) instead of a raw torque
+    public float AirFlipResponse = 5f;     // 1/s how quickly the rider builds up to that rate
     public float WheelReactionScale = 1f;  // rev = nose up, brake = nose down while airborne
 
     // Tricks / arcade ground control
@@ -111,6 +113,10 @@ public sealed class BikeTuning
     public float BurnoutYawTorque = 400f;
     public float BurnoutPush = 0.25f;      // share of rear drive force that reaches the bike during a burnout
     public float FrontWheelInertia = 0.6f;
+
+    // Soil
+    public float SoilDrag = 0.45f;         // rolling resistance from sinking in (× sink / wheel radius)
+    public float RutGuide = 1f;            // how strongly rut walls steer the tyre back into the rut
 
     // Crash
     public bool CrashEnabled = true;
@@ -155,7 +161,9 @@ public sealed class BikeTuning
         AirPitchAssist = 0.8f;
         AirStickOverride = 1f;
         AirHoldDamp = 2.5f;
-        AirPitchTorque = 650f;
+        AirFlipRateDeg = 450f;
+        AirFlipResponse = 6f;
+        AirPitchTorque = 1100f;
         AirYawTorque = 220f;
         AirRollAssist = 0.6f;
 
@@ -243,6 +251,10 @@ public sealed class BikeTuning
         F("air_pitch_kp", "Air pitch stiffness", () => AirPitchKp, v => AirPitchKp = v, 0, 100, 0.5f);
         F("air_pitch_kd", "Air pitch damping", () => AirPitchKd, v => AirPitchKd = v, 0, 40, 0.5f);
         F("air_stick_override", "Air stick override", () => AirStickOverride, v => AirStickOverride = v, 0, 1, 0.05f, "1 = stick fully overrides the assist (flips possible).");
+        F("air_flip_rate", "Flip spin rate (deg/s)", () => AirFlipRateDeg, v => AirFlipRateDeg = v, 0, 900, 10, "Full stick spin rate. 0 = raw torque (Sim).");
+        F("air_flip_response", "Flip response", () => AirFlipResponse, v => AirFlipResponse = v, 0.5f, 30, 0.25f, "How fast the spin builds (lower = heavier).");
+        F("soil_drag", "Soil drag", () => SoilDrag, v => SoilDrag = v, 0, 3, 0.05f, "Resistance from sinking into soft ground/mud.");
+        F("rut_guide", "Rut guidance", () => RutGuide, v => RutGuide = v, 0, 5, 0.1f, "How strongly ruts hold the tyres.");
         F("air_hold_damp", "Air hold damping", () => AirHoldDamp, v => AirHoldDamp = v, 0, 20, 0.25f, "Stops rotation when the stick is released.");
         F("wheelie_assist", "Wheelie assist", () => WheelieAssist, v => WheelieAssist = v, 0, 1, 0.05f, "Pull back = wheelie, the harder you pull the higher.");
         F("wheelie_max_deg", "Wheelie max angle", () => WheelieMaxDeg, v => WheelieMaxDeg = v, 10, 89, 1);

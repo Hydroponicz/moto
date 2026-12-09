@@ -7,7 +7,7 @@ Think *RollerCoaster Tycoon / Thrillville*, but with motocross tracks and a moto
 
 ## Status: milestone 1 (terrain and bike)
 
-- **Deformable terrain.** A 256 × 256 m plot at 0.5 m resolution, split into 32-cell chunks, each with its own mesh and trimesh collider. Dig, dump, flatten, smooth and pack tools track soil volume exactly through a dirt stockpile. Loose soil slumps until it settles at its angle of repose, and packed dirt can hold steeper faces. Tyres pack the soil and wear the grass away along the racing line. Tracks can be saved and loaded.
+- **Deformable terrain.** A 256 × 256 m plot at 0.5 m resolution, split into 32-cell chunks, each with its own mesh and trimesh collider. Dig, dump, flatten, smooth and pack tools track soil volume exactly through a dirt stockpile. Loose soil slumps until it settles at its angle of repose, and packed dirt can hold steeper faces. Tyres pack the soil and wear the grass away along the racing line. Tyres also press real ruts into a 10 cm detail layer: deep in mud and loose dirt, barely on packed ground. Soil heaps into berms and wheelspin throws roost, the ruts guide your wheels, and mud drags and slides. Tracks can be saved and loaded.
 - **Dirt bike physics.** Raycast suspension with separate bump and rebound damping. The tyre model uses slip angle and slip ratio with a friction circle, and grip changes with the surface: loose dirt, packed dirt or grass. The rear wheel has its own spin, driven by a torque curve through a 5-speed gearbox with an automatic clutch. The bike leans the physically correct amount for its speed and steer angle. Weight transfer gives you wheelies and nose dives, and you can pitch and whip the bike in the air. Crashes reset you to the last safe spot.
 - **Debug trainer and console.** Every feature registers its tweakables and actions in one place, and you can drive all of it from the controller.
 - **Self test.** A scripted run checks the bike and terrain automatically. It passes on Godot 4.7.2.
@@ -37,7 +37,7 @@ godot --path . -- --exec "terrain.view Grip; bike.debug_draw 1; game.timescale 0
 |---|---|---|
 | **Ride** | R2 throttle · L2 brake · ○ rear brake (hold in a turn to slide the back out) · L-stick steer (X) and rider lean (Y) · R-stick look · R3 camera · Create reset · L1/R1 shift (manual box) | W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Q/E shift |
 | **Tricks** (Arcade preset) | Pull L-stick back + R2 = wheelie (pull harder = higher, too far loops out) · push forward + L2 = stoppie · R2 + L2 while stopped = burnout, add steer for a donut · in the air hold back/forward to flip, let go to stop rotating | K + W wheelie · I + S stoppie · W + S while stopped (A/D for a donut) · I/K in the air |
-| **Build** | L-stick move cursor · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · D-pad ←→ brush size, ↑↓ strength | Mouse aim · WASD move · MMB drag or Q/E orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · `[` `]` size · `-` `=` strength |
+| **Build** | L-stick move cursor · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · Create water (makes mud) · D-pad ←→ brush size, ↑↓ strength | Mouse aim · WASD move · MMB drag or Q/E orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · 4 water · `[` `]` size · `-` `=` strength |
 | **Global** | △ switch ride/build · Options pause · **touchpad click** (or L3+R3) debug trainer | Tab ride/build · Esc pause · **`** or F1 debug console |
 
 ## Handling presets
@@ -68,6 +68,11 @@ bike.launch                fling the bike to test landings
 bike.trace 5               log speed / pitch vs travel / lean / yaw rate / suspension every 50 ms
 bike.input 1 0 1           hold fixed throttle/brake/steer (repeatable tests); bike.player_control 1 to undo
 bike.preset Sim            switch handling preset (Arcade / Sim)
+bike.teleport -38 52       the starter mud pit (centre -38, 42)
+terrain.view Ruts          colour ruts blue and berms red (also Moisture)
+terrain.wet 4              soak the ground ahead of the bike into mud
+terrain.stamp mudpit       drop a mud pit
+bike.air_flip_rate 450     full-stick flip spin (deg/s); air_flip_response = how fast it builds
 game.timescale 0.25        slow motion
 bike.grip *=1.2            relative edits: +=, -=, *=
 cvars.save                 persist tuning to user://debug_cvars.cfg (auto-loaded next run)

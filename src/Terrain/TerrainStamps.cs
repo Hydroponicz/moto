@@ -14,7 +14,7 @@ namespace Moto.Terrain;
 /// </summary>
 public static class TerrainStamps
 {
-    public static readonly string[] Kinds = { "kicker", "tabletop", "stepup", "roller", "whoops", "berm_left", "berm_right", "pad" };
+    public static readonly string[] Kinds = { "kicker", "tabletop", "stepup", "roller", "whoops", "berm_left", "berm_right", "pad", "mudpit" };
 
     public static void Stamp(DeformableTerrain t, string kind, Transform3D anchor, float scale)
     {
@@ -63,6 +63,7 @@ public static class TerrainStamps
             case "berm_left": Berm(t, start, fwd, -1, s); break;
             case "berm_right": Berm(t, start, fwd, +1, s); break;
             case "pad": Pad(t, start, fwd, 10f * s, 10f * s); break;
+            case "mudpit": MudPit(t, start + fwd * 7f * s, 7f * s); break;
             default: throw new ArgumentException($"Unknown stamp '{kind}'. Kinds: {string.Join(", ", Kinds)}");
         }
         Dbg.Log($"Stamped {kind} at {start.X:0.0},{start.Z:0.0}");
@@ -155,6 +156,27 @@ public static class TerrainStamps
         t.MarkDirty(x0, z0, x1, z1, true);
     }
 
+    /// <summary>A shallow soaked bowl: loose, saturated soil for testing ruts, roost and mud handling.</summary>
+    private static void MudPit(DeformableTerrain t, Vector3 centre, float radius)
+    {
+        var d = t.Data;
+        if (!Bounds(t, centre, radius + 1f, out int x0, out int z0, out int x1, out int z1)) return;
+        t.BakeDetail(x0, z0, x1, z1);
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 p = d.VertexWorld(x, z);
+            float r = new Vector2(p.X - centre.X, p.Z - centre.Z).Length() / radius;
+            if (r >= 1.1f) continue;
+            int i = d.Index(x, z);
+            float k = 1f - Smooth(r);
+            d.Height[i] = Mathf.Lerp(d.Height[i], centre.Y - 0.35f, k * 0.9f);
+            d.Moisture[i] = (byte)Math.Max(d.Moisture[i], (int)(255 * (1f - Smooth((r - 0.6f) / 0.5f))));
+            if (r < 1f) { d.Compaction[i] = (byte)Math.Min(d.Compaction[i], (byte)60); d.Grass[i] = 0; }
+        }
+        t.MarkDirty(x0, z0, x1, z1, true);
+    }
+
     private static void Apply(TerrainData d, int x, int z, float h, bool shaped)
     {
         int i = d.Index(x, z);
@@ -188,5 +210,6 @@ public static class TerrainStamps
         Stamp(t, "berm_left", At(-22, 10, 180), 1f);    // back toward the start
         Stamp(t, "stepup", At(30, -10, 0), 1f);         // off to the side
         Stamp(t, "kicker", At(-55, 20, 90), 1.4f);     // big one, pointing -X
+        Stamp(t, "mudpit", At(-38, 49, 0), 1f);         // mud bowl centred at (-38, 42)
     }
 }

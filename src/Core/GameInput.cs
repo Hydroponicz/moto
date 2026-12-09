@@ -42,6 +42,7 @@ public partial class GameInput : Node
     public const string ToolSmooth = "tool_smooth";
     public const string ToolFlatten = "tool_flatten";
     public const string ToolPack = "tool_pack";
+    public const string ToolWater = "tool_water";
     public const string BrushBigger = "brush_bigger";
     public const string BrushSmaller = "brush_smaller";
     public const string BrushStronger = "brush_stronger";
@@ -170,6 +171,7 @@ public partial class GameInput : Node
         Bind(ToolSmooth, 0.5f, Btn(JoyButton.X), Key(Godot.Key.Key1));
         Bind(ToolFlatten, 0.5f, Btn(JoyButton.A), Key(Godot.Key.Key2));
         Bind(ToolPack, 0.5f, Btn(JoyButton.B), Key(Godot.Key.Key3));
+        Bind(ToolWater, 0.5f, Btn(JoyButton.Back), Key(Godot.Key.Key4)); // Create: only read in build mode
         Bind(BrushBigger, 0.5f, Btn(JoyButton.DpadRight), Key(Godot.Key.Bracketright));
         Bind(BrushSmaller, 0.5f, Btn(JoyButton.DpadLeft), Key(Godot.Key.Bracketleft));
         Bind(BrushStronger, 0.5f, Btn(JoyButton.DpadUp), Key(Godot.Key.Equal));

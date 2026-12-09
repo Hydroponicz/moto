@@ -16,11 +16,14 @@ So the playable plot uses `DeformableTerrain`. Terrain3D is still a good choice 
 
 ### Data model
 
-`TerrainData` stores one value per vertex in three layers:
+`TerrainData` stores one value per vertex in four layers:
 
 - `Height` in metres
 - `Compaction` from 0 (loose) to 255 (hard-packed)
 - `Grass` from 0 to 255
+- `Moisture` from 0 (dry) to 255 (saturated mud)
+
+On top of that sits a **rut detail layer**: height offsets on a 10 cm grid (`DetailSub` = 5 per 0.5 m cell), stored in sparse tiles that match the 32-cell chunks and are only allocated where tyres have touched the ground. The surface is base height plus detail offset (`SampleSurface`). Detail offsets are real soil: `TotalVolume` counts them, and `BakeDetail` moves them exactly into the base heights before any brush or stamp edits that area. Track files are version 2 (moisture plus detail tiles); version 1 files still load.
 
 Mesh, collision and height queries all split each cell into the same two triangles, along the diagonal from (x+1, z) to (x, z+1). That means `SampleHeight` returns exactly the surface the bike drives on.
 
@@ -29,7 +32,11 @@ Mesh, collision and height queries all split each cell into the same two triangl
 - **Dig and dump** loosen the soil they touch.
 - **Pack** raises compaction and lets the soil settle slightly.
 - **Slumping** relaxes any pair of neighbouring vertices whose height difference is steeper than the angle of repose. The repose angle blends from 34° for loose soil to 68° for packed soil. Soil only moves between vertices, so total volume is conserved.
-- **Tyres** pack the soil and wear the grass away over time. These changes are batched into rebuilds at about 8 Hz so riding doesn't rebuild chunks every tick. Ruts are optional (`terrain.ruts`).
+- **Tyres** pack the soil and wear the grass away over time. Mud barely packs.
+- **Ruts** (`DeformableTerrain.ApplyWheel`, toggle `terrain.deform`). Each tick a loaded tyre presses into the detail layer. Sinkage per pass is `soft × load`, where `soft` blends `SinkLoose`, `SinkPacked` and `SinkMud` by compaction and moisture, and grass roots resist it. A pass takes contact length ÷ speed, so the depth rate is `soft × load × (|v| + SpinDig × wheelspin + SettleSpeed) / contact length`, capped at a maximum rut depth per soil type. The removed soil goes into berms beside the rut; a spinning rear tyre throws `RoostPerSlip × slip` of it backwards as roost splats. Rut walls then slump to the soil's repose angle (`MudReposeDeg` in mud). Every step only moves soil, so volume is exact.
+- **Feedback to the bike.** `ApplyWheel` returns the sinkage and moisture. The tyre gets bulldozing drag (`bike.soil_drag × sink / wheel radius × load`) and mud grip (`terrain.grip_mud`). Wheel rays hit the 0.5 m collider, then move onto the detail surface and tilt their normal by its slope. Rut walls push the tyre back toward the rut bottom (`bike.rut_guide`), and that slope is capped because a tyre bridges the 10 cm grid. Riding in an existing rut is easier: it's already at full depth, so there's little left to sink.
+- **Rendering.** Chunks with detail within `terrain.detail_view_distance` (default 50 m) of the camera draw at 10 cm resolution, split into 4 × 4 tiles. Edits mark only the touched tiles, so a tyre redraws one or two small tiles, batched at about 8 Hz. Collision always stays at 0.5 m.
+
 
 ## Bike physics
 
@@ -56,6 +63,7 @@ All of these are 0 or off in Sim, and each has its own `bike.*` cvar.
 - **Landing.** `LandingAbsorb` cancels a share of pitch and roll spin on touchdown after more than 0.25 s of air.
 - **Burnout.** Throttle plus brake below 3 m/s. The rear brake and traction assist let go, only `BurnoutPush` of the rear force moves the bike, the spinning tyre loses side grip (combined slip), and steer adds `BurnoutYawTorque` for donuts.
 - **Level frame through flips.** `rightFlat` (level right axis) is kept on the same side as the bike's own right axis, and falls back to it near vertical, so it never flips as the nose passes 90°. Pitch is measured over the full ±180° against `headingFlat`. Without this, the lean reading jumped 180° mid-flip and the balance controller rolled the bike sideways.
+- **Flip control.** With `AirFlipRateDeg` > 0, the stick sets a target spin rate rather than a torque. The rider builds up to that rate at `AirFlipResponse` (capped by `AirPitchTorque`) and then holds it, so a flip starts with a firm push and carries steady momentum instead of accelerating the whole way round. Releasing the stick lets `AirHoldDamp` bleed the spin off over about 0.4 s.
 - **Roll axis.** With one wheel down or in the air, the lean controller rolls about the level heading instead of the bike's pitched forward axis, so roll torque doesn't leak into yaw during wheelies, stoppies and flips.
 
 ## Debug system contract

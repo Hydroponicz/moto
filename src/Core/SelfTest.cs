@@ -248,6 +248,8 @@ public partial class SelfTest : Node
                 bike.InThrottle = 0f;
                 float yawFlip0 = bike.GlobalRotation.Y;
                 Dbg.Execute("bike.launch");
+                await Wait(0.05);
+                bike.ApplyCentralImpulse(Vector3.Up * bike.Mass * 2.5f); // a bit more air than a test launch
                 float rotated = 0, worstLean = 0;
                 for (int i = 0; i < 60; i++)
                 {
@@ -266,6 +268,57 @@ public partial class SelfTest : Node
                 Dbg.Log($"  manual flip: rotated {rotated:0}° nose-up, worst lean {worstLean:0}°, heading change {flipYaw:0}°, crashed={bike.Crashed}");
                 Check(rotated > 300f, "stick back in the air completes a backflip");
                 Check(worstLean < 25f && flipYaw < 25f, "backflip stays in plane (no sideways roll or twist)");
+                bike.ResetToSafe();
+                await Wait(1.0);
+            }
+
+            // Tyre deformation: ride through the starter mud pit (centre -38, 42), then a burnout in it.
+            if (terrain.DeformEnabled)
+            {
+                // Same run on firm ground first, for the speed comparison.
+                bike.TeleportTo(new Vector3(-20, 0, 52), Basis.Identity);
+                await Wait(1.0);
+                bike.InThrottle = 0.5f;
+                await Wait(2.5);
+                float firmSpeed = bike.SpeedMs;
+                bike.InThrottle = 0f; bike.InBrake = 1f;
+                await Wait(1.5);
+                bike.InBrake = 0f;
+
+                double vol0 = terrain.Data.TotalVolume();
+                bike.TeleportTo(new Vector3(-38, 0, 52), Basis.Identity);
+                await Wait(1.0);
+                bike.InThrottle = 0.5f;
+                float maxSink = 0, maxMud = 0;
+                for (int i = 0; i < 50; i++)
+                {
+                    await Wait(0.05);
+                    maxSink = Mathf.Max(maxSink, bike.Rear.Sink);
+                    maxMud = Mathf.Max(maxMud, bike.Rear.Mud);
+                }
+                float mudSpeed = bike.SpeedMs;
+                float rutAfterRide = terrain.DeepestRut();
+                // Burnout in the mud: spinning digs.
+                bike.InThrottle = 0f; bike.InBrake = 1f;
+                await Wait(1.5);
+                bike.InThrottle = 1f;
+                await Wait(2.0);
+                bike.InThrottle = 0f; bike.InBrake = 0f;
+                await Wait(0.5);
+                double vol1 = terrain.Data.TotalVolume();
+                float rutAfterBurnout = terrain.DeepestRut();
+                Dbg.Log($"  mud: firm {firmSpeed * 3.6f:0} km/h vs mud {mudSpeed * 3.6f:0} km/h, max sink {maxSink * 100:0.0} cm, mud {maxMud:0.00}, " +
+                        $"deepest rut {rutAfterRide * 100:0.0} cm → {rutAfterBurnout * 100:0.0} cm after burnout, volume change {(vol1 - vol0) * 1000:0.000} L, crashed={bike.Crashed}");
+                Check(maxMud > 0.5f && rutAfterRide > 0.04f, "riding through mud leaves ruts");
+                Check(mudSpeed < firmSpeed * 0.9f, "mud slows the bike down");
+                Check(rutAfterBurnout > rutAfterRide + 0.02f, "wheelspin digs deeper");
+                Check(Math.Abs(vol1 - vol0) < 1e-3, "tyre deformation conserves soil volume");
+
+                // Digging through ruts bakes them into the terrain without losing volume.
+                double vRut0 = terrain.Data.TotalVolume();
+                float dug2 = terrain.Dig(new Vector3(-38, 0, 42), 1.5f, 0.5f, 0.2f);
+                double vRut1 = terrain.Data.TotalVolume();
+                Check(Math.Abs((vRut0 - vRut1) - dug2) < 0.01 * dug2 + 1e-3, "dig through ruts: volume accounting");
                 bike.ResetToSafe();
                 await Wait(1.0);
             }

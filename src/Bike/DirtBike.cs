@@ -36,6 +36,8 @@ public partial class DirtBike : RigidBody3D
         public Vector3 Contact, Normal;
         public float Load, Fx, Fy, VLong, VLat, SlipRatio, SlipAngleDeg, Grip;
         public Vector3 HubWorld;     // for visuals
+        public float Sink, Mud;      // soil feedback from the terrain (last tick)
+        public Vector2 RutSlope;     // gradient of the rut/berm detail under the tyre
     }
 
     public readonly BikeTuning T = new();
@@ -381,8 +383,22 @@ public partial class DirtBike : RigidBody3D
                 // After a manual rotation, releasing the stick stops the spin (relative to the arc).
                 if (stick > 0.3f) _airManual = true;
                 if (_airManual) state.ApplyTorque(-rightFlat * (pitchRate - trajRate) * T.AirHoldDamp * (1f - stick) * Inertia.X);
+                if (T.AirFlipRateDeg > 0f)
+                {
+                    // Flip control: the stick asks for a spin *rate*. The rider builds it up against the
+                    // bike's inertia (AirFlipResponse, capped at AirPitchTorque) and then it holds steady,
+                    // so a flip starts with a committed push and carries momentum instead of
+                    // accelerating the whole way round.
+                    if (stick > 0.05f)
+                    {
+                        float targetRate = -InLeanFwd * Mathf.DegToRad(T.AirFlipRateDeg);
+                        float maxAcc = T.AirPitchTorque / Inertia.X;
+                        float flipAcc = Mathf.Clamp((targetRate - (pitchRate - trajRate)) * T.AirFlipResponse, -maxAcc, maxAcc);
+                        state.ApplyTorque(rightFlat * flipAcc * Inertia.X);
+                    }
+                }
                 // Direct rider input on top (works even with the assist off).
-                state.ApplyTorque(-rightFlat * InLeanFwd * T.AirPitchTorque);
+                else state.ApplyTorque(-rightFlat * InLeanFwd * T.AirPitchTorque);
                 state.ApplyTorque(upNR * -InSteer * T.AirYawTorque);
                 state.ApplyTorque(rightFlat * _wheelReactionTorque);
             }
@@ -463,13 +479,37 @@ public partial class DirtBike : RigidBody3D
         float rayLen = T.SuspRest + T.WheelRadius;
         w.PrevCompression = w.Compression;
 
-        var query = PhysicsRayQueryParameters3D.Create(mount, mount + down * rayLen, PhysicsLayers.Drivable, exclude);
+        var query = PhysicsRayQueryParameters3D.Create(mount, mount + down * (rayLen + 0.4f), PhysicsLayers.Drivable, exclude);
         var hit = space.IntersectRay(query);
 
-        if (hit.Count == 0)
+        // The collider is the 0.5 m terrain; ruts and berms live in a finer detail layer on top, so
+        // move the hit onto that surface (and tilt the normal by its slope).
+        Vector3 contact = Vector3.Zero, n = Vector3.Up;
+        float dist = float.MaxValue;
+        w.RutSlope = Vector2.Zero;
+        if (hit.Count > 0)
+        {
+            contact = hit["position"].AsVector3();
+            n = hit["normal"].AsVector3();
+            if (Terrain != null && hit["collider"].AsGodotObject() is Node cn && cn.GetParent() is Moto.Terrain.TerrainChunk)
+            {
+                float off = Terrain.Data.SampleDetail(contact.X, contact.Z);
+                if (off != 0f)
+                {
+                    contact -= down * (off / Mathf.Max(0.3f, -down.Y));
+                    // A tyre bridges the rut, so it feels a gentler slope than the 10 cm grid; cap it.
+                    w.RutSlope = Terrain.Data.SampleDetailGradient(contact.X, contact.Z).LimitLength(0.45f);
+                    n = (n + new Vector3(-w.RutSlope.X, 0f, -w.RutSlope.Y)).Normalized();
+                }
+            }
+            dist = (contact - mount).Length();
+        }
+
+        if (dist > rayLen)
         {
             w.Grounded = false;
             w.Load = w.Fx = w.Fy = 0;
+            w.Sink = 0;
             w.Compression = Mathf.MoveToward(w.Compression, 0, dt * 2f);
             // free wheel: slowly spin down; the rear still gets engine torque (revving in the air)
             float before = w.Omega;
@@ -483,9 +523,6 @@ public partial class DirtBike : RigidBody3D
             return;
         }
 
-        Vector3 contact = hit["position"].AsVector3();
-        Vector3 n = hit["normal"].AsVector3();
-        float dist = (contact - mount).Length();
         float comp = rayLen - dist;
         w.Compression = comp;
         w.Grounded = true;
@@ -516,6 +553,9 @@ public partial class DirtBike : RigidBody3D
         Vector3 applyRel = b * local;          // lateral + normal forces (roll behaviour)
         Vector3 applyLongRel = b * longLocal;  // drive/brake forces (pitch: weight transfer, wheelies, dive)
         state.ApplyForce(upNR * susp, applyRel);
+        // Rut walls push the tyre back toward the bottom of the rut (rut-following).
+        if (w.RutSlope != Vector2.Zero)
+            state.ApplyForce(new Vector3(-w.RutSlope.X, 0f, -w.RutSlope.Y) * susp * T.RutGuide, applyRel);
 
         // ---- tyre frame
         Vector3 wf = (heading - n * heading.Dot(n)).Normalized();
@@ -585,6 +625,8 @@ public partial class DirtBike : RigidBody3D
             w.SlipRatio = 0f;
         }
         fx -= vLong * T.RollingResistance;
+        // Soft ground: the tyre keeps climbing out of the rut it's pressing (bulldozing).
+        fx -= Mathf.Clamp(vLong / 0.5f, -1f, 1f) * w.Load * (w.Sink / T.WheelRadius) * T.SoilDrag;
 
         // Burnout: a tyre spinning far faster than the ground has almost no side grip
         // (combined slip: the force points along the slip velocity), so the back swings round.
@@ -609,7 +651,11 @@ public partial class DirtBike : RigidBody3D
 
         // ---- terrain feedback (packing, grass wear, ruts)
         float slipSpeed = Mathf.Abs(vLat) + (isRear ? Mathf.Abs(w.Omega * T.WheelRadius - vLong) : 0f);
-        Terrain?.ApplyWheel(contact, w.Load, slipSpeed, dt);
+        if (Terrain != null)
+        {
+            var soil = Terrain.ApplyWheel(contact, wf, w.Load, vLong, isRear ? Mathf.Abs(w.Omega * T.WheelRadius - vLong) : 0f, isRear, dt);
+            w.Sink = soil.Sink; w.Mud = soil.Moisture;
+        }
 
         if (DrawDebug)
         {
@@ -766,6 +812,7 @@ public partial class DirtBike : RigidBody3D
         Dbg.Watch("bike.pitch", () => $"{PitchDeg,5:0.0}°  travel {VelPitchDeg,5:0.0}°  yaw rate {YawRateDeg,5:0}°/s", this);
         Dbg.Watch("bike.air", () => Grounded ? $"last {LastAirTime:0.00}s  best {BestAirTime:0.00}s" : $"AIR {AirTime:0.00}s", this);
         Dbg.Watch("bike.trick", () => Trick == "" ? "-" : Trick == "burnout" ? $"burnout  rear slip {Rear.SlipRatio:0.0}" : $"{Trick} {TrickAngleDeg:0}°", this);
+        Dbg.Watch("bike.soil", () => $"sink F {Front.Sink * 100f:0.0} R {Rear.Sink * 100f:0.0} cm  mud {Mathf.Max(Front.Mud, Rear.Mud) * 100f:0}%", this);
         Dbg.Watch("bike.state", () => Crashed ? "CRASHED" : Frozen ? "frozen" : PlayerControlled ? "ok" : "AI/fixed input", this);
     }
 }

@@ -5,7 +5,7 @@ using Moto.Terrain;
 
 namespace Moto.Build;
 
-public enum TerraformOp { None, Dig, Dump, Smooth, Flatten, Pack }
+public enum TerraformOp { None, Dig, Dump, Smooth, Flatten, Pack, Water }
 
 /// <summary>
 /// Build mode: a top-down brush cursor that shapes the terrain.
@@ -33,6 +33,7 @@ public partial class TerraformTool : Node3D
     public float FlattenRate = 1.2f;
     public float SmoothRate = 5f;
     public float PackRate = 1.5f;
+    public float WaterRate = 0.8f;   // moisture per second at the brush centre (Create / 4)
 
     public float Stockpile = 40f;        // m³ of loose dirt on hand
     public float StockpileCapacity = 400f;
@@ -177,6 +178,7 @@ public partial class TerraformTool : Node3D
 
         if (GameInput.Held(GameInput.ToolSmooth)) { Terrain.Smooth(Cursor, Radius, SmoothRate * Strength, dt); CurrentOp = TerraformOp.Smooth; return; }
         if (GameInput.Held(GameInput.ToolPack)) { Terrain.Pack(Cursor, Radius, PackRate * Strength, dt); CurrentOp = TerraformOp.Pack; return; }
+        if (GameInput.Held(GameInput.ToolWater)) { Terrain.Wet(Cursor, Radius, WaterRate * Strength, dt); CurrentOp = TerraformOp.Water; return; }
 
         if (dig > 0.01f)
         {
@@ -212,6 +214,7 @@ public partial class TerraformTool : Node3D
             TerraformOp.Flatten => new Color(1f, 1f, 0.3f),
             TerraformOp.Smooth => new Color(0.6f, 1f, 0.6f),
             TerraformOp.Pack => new Color(0.9f, 0.6f, 1f),
+            TerraformOp.Water => new Color(0.2f, 0.45f, 1f),
             _ => new Color(1, 1, 1, 0.9f),
         };
         _ring.SurfaceBegin(Mesh.PrimitiveType.Lines, _ringMat);
@@ -257,6 +260,7 @@ public partial class TerraformTool : Node3D
         Dbg.Float("build.flatten_rate", "Flatten rate (m/s)", () => FlattenRate, v => FlattenRate = v, 0.05f, 10f, 0.05f, null, this, persist: true);
         Dbg.Float("build.smooth_rate", "Smooth rate", () => SmoothRate, v => SmoothRate = v, 0.1f, 30f, 0.25f, null, this, persist: true);
         Dbg.Float("build.pack_rate", "Pack rate", () => PackRate, v => PackRate = v, 0.1f, 10f, 0.1f, null, this, persist: true);
+        Dbg.Float("build.water_rate", "Water rate", () => WaterRate, v => WaterRate = v, 0.05f, 5f, 0.05f, "Hold Create (4) to soak the ground into mud.", this, persist: true);
         Dbg.Command("build.flatten_target", "<height>", "Set the flatten target height manually.", a => { FlattenTarget = Dbg.ParseFloat(a[0]); _flattenLatched = true; }, this);
         Dbg.Watch("build.cursor", () => Active ? $"{Cursor.X:0.0}, {Cursor.Y:0.00}, {Cursor.Z:0.0}" : "-", this);
         Dbg.Watch("build.surface", () =>

@@ -61,8 +61,28 @@ public partial class TerrainChunk : Node3D
         }
     }
 
-    public void RebuildMesh()
+    /// <summary>True while this chunk shows the 10 cm tyre-detail mesh.</summary>
+    public bool HiRes { get; private set; }
+
+    /// <summary>Detail tiles per chunk side (each redrawn on its own, so a tyre only costs 1-2 tiles).</summary>
+    public const int Quads = 4;
+    public const ushort AllQuads = 0xFFFF;
+
+    /// <summary>Rebuild the render mesh. In hi-res mode only the detail tiles in <paramref name="quadMask"/> are redrawn.</summary>
+    public void RebuildMesh(bool hiRes, ushort quadMask = AllQuads)
     {
+        if (hiRes)
+        {
+            if (!HiRes) quadMask = AllQuads;
+            HiRes = true;
+            _meshInstance.Visible = false;
+            for (int q = 0; q < Quads * Quads; q++)
+                if ((quadMask & (1 << q)) != 0) RebuildDetailQuad(q);
+            return;
+        }
+        if (HiRes && _quadInst != null) foreach (var mi in _quadInst) if (mi != null) mi.Visible = false;
+        HiRes = false;
+        _meshInstance.Visible = true;
         int vx = Cells + 1;
         for (int z = 0; z <= Cells; z++)
         for (int x = 0; x <= Cells; x++)
@@ -87,6 +107,96 @@ public partial class TerrainChunk : Node3D
         _mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
     }
 
+    // ---- detail-resolution render mesh (collision stays at base resolution; wheels add the
+    // detail offset themselves)
+    private static int[] _hiIndices;
+    private static int _hiN;
+    private MeshInstance3D[] _quadInst;
+    private ArrayMesh[] _quadMesh;
+    private Vector3[] _hv, _hn;
+    private Color[] _hc, _qc;
+    private Vector2[] _huv;
+    private float[] _hh;
+
+    private void RebuildDetailQuad(int q)
+    {
+        int S = TerrainData.DetailSub;
+        int qCells = Cells / Quads;              // base cells per quad side
+        int n = qCells * S, vx = n + 1;          // detail cells / verts per quad side
+        if (_hiIndices == null || _hiN != n)
+        {
+            _hiN = n;
+            _hiIndices = new int[n * n * 6];
+            int k = 0;
+            for (int z = 0; z < n; z++)
+            for (int x = 0; x < n; x++)
+            {
+                int i00 = z * vx + x, i10 = i00 + 1, i01 = i00 + vx, i11 = i01 + 1;
+                _hiIndices[k++] = i00; _hiIndices[k++] = i10; _hiIndices[k++] = i01;
+                _hiIndices[k++] = i10; _hiIndices[k++] = i11; _hiIndices[k++] = i01;
+            }
+        }
+        if (_quadInst == null)
+        {
+            _quadInst = new MeshInstance3D[Quads * Quads];
+            _quadMesh = new ArrayMesh[Quads * Quads];
+        }
+        if (_quadInst[q] == null)
+        {
+            _quadMesh[q] = new ArrayMesh();
+            _quadInst[q] = new MeshInstance3D { Mesh = _quadMesh[q], MaterialOverride = _meshInstance.MaterialOverride };
+            AddChild(_quadInst[q]);
+        }
+        _quadInst[q].Visible = true;
+        _hv ??= new Vector3[vx * vx];
+        _hn ??= new Vector3[vx * vx];
+        _hc ??= new Color[vx * vx];
+        _huv ??= new Vector2[vx * vx];
+        int hw = vx + 2;
+        _hh ??= new float[hw * hw];
+        int bvx = qCells + 1;
+        _qc ??= new Color[bvx * bvx];
+
+        int bx0 = X0 + (q % Quads) * qCells, bz0 = Z0 + (q / Quads) * qCells;
+        for (int z = 0; z <= qCells; z++)
+        for (int x = 0; x <= qCells; x++)
+            _qc[z * bvx + x] = _owner.VertexColor(_d.Index(bx0 + x, bz0 + z), bx0 + x, bz0 + z);
+
+        float dcs = _d.DetailCellSize;
+        int dx0 = bx0 * S, dz0 = bz0 * S;
+        for (int j = -1; j <= vx; j++)
+        for (int i = -1; i <= vx; i++)
+        {
+            float wx = _d.Origin.X + (dx0 + i) * dcs, wz = _d.Origin.Z + (dz0 + j) * dcs;
+            _hh[(j + 1) * hw + (i + 1)] = _d.SampleHeight(wx, wz) + _d.D(dx0 + i, dz0 + j);
+        }
+        for (int j = 0; j < vx; j++)
+        for (int i = 0; i < vx; i++)
+        {
+            int li = j * vx + i, hi = (j + 1) * hw + (i + 1);
+            float wx = _d.Origin.X + (dx0 + i) * dcs, wz = _d.Origin.Z + (dz0 + j) * dcs;
+            _hv[li] = new Vector3(wx, _hh[hi], wz);
+            _hn[li] = new Vector3(_hh[hi - 1] - _hh[hi + 1], 2f * dcs, _hh[hi - hw] - _hh[hi + hw]).Normalized();
+            int cx = Mathf.Min(i / S, qCells - 1), cz = Mathf.Min(j / S, qCells - 1);
+            float fx = (i - cx * S) / (float)S, fz = (j - cz * S) / (float)S;
+            Color a = _qc[cz * bvx + cx].Lerp(_qc[cz * bvx + cx + 1], fx);
+            Color b = _qc[(cz + 1) * bvx + cx].Lerp(_qc[(cz + 1) * bvx + cx + 1], fx);
+            float off = _hh[hi] - _d.SampleHeight(wx, wz);
+            _hc[li] = _owner.DetailColor(a.Lerp(b, fz), off);
+            _huv[li] = new Vector2(wx, wz);
+        }
+
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = _hv;
+        arrays[(int)Mesh.ArrayType.Normal] = _hn;
+        arrays[(int)Mesh.ArrayType.Color] = _hc;
+        arrays[(int)Mesh.ArrayType.TexUV] = _huv;
+        arrays[(int)Mesh.ArrayType.Index] = _hiIndices;
+        _quadMesh[q].ClearSurfaces();
+        _quadMesh[q].AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+    }
+
     public void RebuildCollision()
     {
         int vx = Cells + 1;
@@ -98,6 +208,10 @@ public partial class TerrainChunk : Node3D
         _shape.SetFaces(_faces);
     }
 
-    public void SetMaterial(Material m) => _meshInstance.MaterialOverride = m;
+    public void SetMaterial(Material m)
+    {
+        _meshInstance.MaterialOverride = m;
+        if (_quadInst != null) foreach (var mi in _quadInst) if (mi != null) mi.MaterialOverride = m;
+    }
     public void SetCollisionVisible(bool v) => _colShape.Visible = v;
 }
