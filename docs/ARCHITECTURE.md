@@ -40,13 +40,13 @@ Mesh, collision and height queries all split each cell into the same two triangl
 
 ### Tyre spray
 
-`WheelSpray` (a child of the bike, created in `DirtBike._Ready`) has a clod emitter and a dust emitter per wheel. Both are world-space `GPUParticles3D`, placed at the contact patch of the interpolated bike every frame. Their strengths, 0 to 1, come from the wheel state that `ApplyWheel` returns (`Loose`, `Mud`, `GrassCover`) plus `Wheel.Spin` and speed:
+`WheelSpray` (a child of the bike, created in `DirtBike._Ready`) works out a strength from 0 to 1 per wheel every frame. Strengths come from the wheel state that `ApplyWheel` returns (`Loose`, `Mud`, `GrassCover`) plus `Wheel.Spin` and speed:
 
 - **Roost** (rear only) rises with wheelspin. Packed ground and grass throw less.
 - **Splash** rises with speed through wet ground.
 - **Dust** rises with speed on dry, loose dirt.
 
-Clods are coloured by soil, mud and grass, and land on a `GPUParticlesCollisionHeightField3D` that follows the camera. The bike's meshes are on visual layer 2 so the height map ignores them. Splash and muddy roost build a mud coat on the bike (`BikeVisual.SetMudCoat`). The particles are visual only; the soil really moved is the roost splat in `ApplyWheel`. Cvars and commands are under `spray.*`; the `spray.wheels` watch shows the live strengths.
+**Clods** are simulated on the CPU, not as GPU particles, because GPU particle collision isn't reliable across renderers. Each clod flies ballistically, then collides with `DeformableTerrain.HeightAt` (the real surface, ruts included). Dry clods skip once; mud clods stick. Landed clods stay on the ground as ruts are dug under them, then shrink away after `spray.clod_linger`. One `MultiMeshInstance3D` draws them all. The budget recycles the oldest clod. `WorstClodBelowGround` feeds the `spray.clods` watch and the self test. **Dust** uses GPU particles because it only drifts. Splash and muddy roost build a mud coat on the bike (`BikeVisual.SetMudCoat`). All of this is visual only; the soil really moved is the roost splat in `ApplyWheel`. Cvars and commands are under `spray.*`; `spray.wheels` shows the live strengths.
 
 
 ## Bike physics
@@ -57,9 +57,14 @@ The bike is a single `RigidBody3D` plus two raycast wheels. Everything happens i
 - **Where forces act.** Normal and lateral forces are applied at a virtual contact patch on the leaned bike's centre plane, which gives real bike balance: equilibrium at tan(lean) = v²/(gR). `TireForceLift` moves that patch up toward the centre of mass to soften it. Drive and brake forces use their own height (`TireForceLiftLong`), so weight transfer, wheelies and nose dives stay strong.
 - **Steering.** The stick sets a target lean, capped at atan(grip × margin). A PD controller reaches that lean, and the front wheel steers to the angle that matches the *actual* lean at the current speed. The result is coordinated turns that stay inside the grip limit. Below about 2 m/s it blends to direct steering.
 - **Yaw stability.** Damps any yaw rate beyond what the steering geometry asks for, which stops throttle-on spin-outs. Holding the rear brake (○) fades it out, so you can brake-slide the back end around for tight turns. Traction assist also saves rear grip that's needed for cornering (friction circle).
+- **Drive grip.** The rear tyre's drive force uses its own grip limit, `maxFLong = grip × surface × load × DriveGrip`. In mud only part of the grip loss applies to drive and braking (`MudTraction`), while side grip takes the whole mud penalty. The friction circle becomes an ellipse. Arcade uses `DriveGrip` 1.3 and `MudTraction` 0.5, so the bike hooks up and drives through mud but still slides around in it.
 - **Jumps.** On takeoff, `TakeoffAbsorb` cancels most of the pitch spin that doesn't match the jump's arc, like a rider's legs soaking up the lip kick. In the air, `AirPitchAssist` keeps the nose on the trajectory, and the left stick offsets it by up to `AirPitchRangeDeg` (back = nose up). Revving the rear wheel lifts the nose and braking drops it, through wheel reaction torque. With only one wheel down, pitch is damped (`OneWheelPitchDamp`) to tame bucking on crests and steady wheelies.
 - **Rear wheel.** It integrates its own angular velocity in 8 substeps against the slip-ratio tyre force. Traction assist caps drive torque near the grip limit; lower it for roost and powerslides.
 - **Gearbox.** Shifts are based on road speed (allowing about 25 % slip), so wheelspin doesn't trigger upshifts.
+
+**Air frame.** With both wheels off the ground, the level frame is built from the bike's own side axis, flattened (`b.X` with Y removed). Lean is `asin(-b.X.Y)`. Both stay continuous all the way round a flip at any lean, and a clean flip reads 0° lean throughout. On the ground the frame is still built from `fwd × Up`. In the air, stick left/right (lean target and whip torque) fades out as the bike pitches away from level and as the stick is pushed forward or back (`bike.air_flip_steer_cut`). A flip pulled on one stick always picks up some sideways input, and mid-flip that torque would twist the bike out of plane.
+
+**Releasing a flip** (Arcade, `bike.air_flip_finish`). Let go more than about halfway round and the rider carries the spin on to the landing angle at 80 % of the flip rate. Let go earlier, or over-rotated past the landing, and the air assist pulls it back the short way (the hold damping stops the spin first).
 
 Every tunable lives in `BikeTuning` and is registered as a persistent `bike.*` cvar.
 

@@ -202,6 +202,14 @@ public partial class DirtBike : RigidBody3D
         if (rightFlat.LengthSquared() < 0.04f) rightFlat = new Vector3(b.X.X, 0f, b.X.Z);
         if (rightFlat.Dot(b.X) < 0f) rightFlat = -rightFlat;
         rightFlat = rightFlat.LengthSquared() < 1e-4f ? b.X : rightFlat.Normalized();
+        // In the air (both wheels off last tick) use the bike's own side axis, flattened. It stays
+        // continuous through a whole flip at any lean, so nothing snaps as the bike passes vertical.
+        bool airFrame = !Front.Grounded && !Rear.Grounded && !Crashed;
+        if (airFrame)
+        {
+            Vector3 sideFlat = new(b.X.X, 0f, b.X.Z);
+            if (sideFlat.LengthSquared() > 0.04f) rightFlat = sideFlat.Normalized();
+        }
         Vector3 headingFlat = Vector3.Up.Cross(rightFlat).Normalized(); // level travel direction of the bike
         Vector3 upNR = rightFlat.Cross(fwd).Normalized(); // bike up with lean removed
         Vector3 com = state.CenterOfMass;                  // offset from origin, global orientation
@@ -230,12 +238,23 @@ public partial class DirtBike : RigidBody3D
         // rider's counter-steer settles into a coordinated turn. Below ~2 m/s it blends to
         // direct steering so you can still turn around slowly.
         Vector3 upNow = b.Y;
-        float roll = Mathf.Atan2(upNow.Dot(rightFlat), upNow.Dot(upNR));
+        // In the air, lean = how far the side axis tips out of level: 0 all the way round a clean flip.
+        float roll = airFrame ? Mathf.Asin(Mathf.Clamp(-b.X.Y, -1f, 1f)) : Mathf.Atan2(upNow.Dot(rightFlat), upNow.Dot(upNR));
         LeanDeg = Mathf.RadToDeg(roll);
         const float g = 9.81f;
         float gripLean = Mathf.Atan(Mathf.Max(0.2f, T.Grip * _lastSurfaceGrip * T.LeanGripMargin));
         float maxLean = Mathf.Min(Mathf.DegToRad(T.MaxLeanDeg), gripLean);
         float targetLean = InSteer * maxLean * Mathf.Clamp((speed - 1f) / 4f, 0f, 1f);
+        // Air: stick left/right only leans/whips the bike while it's near level and not being flipped.
+        // Pulling a flip on one stick always picks up some sideways input, and mid-flip a lean or
+        // whip torque points along the bike's spin plane and twists it out sideways.
+        float airSteer = InSteer;
+        if (airFrame)
+        {
+            float level = Mathf.Max(0f, Mathf.Cos(pitch));
+            airSteer *= level * level * Mathf.Clamp(1f - Mathf.Abs(InLeanFwd) * T.AirFlipSteerCut, 0f, 1f);
+            targetLean = airSteer * maxLean;
+        }
         TargetLeanDeg = Mathf.RadToDeg(targetLean);
 
         float maxSteer = Mathf.DegToRad(Mathf.Lerp(T.MaxSteerDeg, T.HighSpeedSteerDeg, Mathf.Clamp(speed / T.SteerSpeedFalloff, 0, 1)));
@@ -385,11 +404,34 @@ public partial class DirtBike : RigidBody3D
                 float stick = Mathf.Abs(InLeanFwd);
                 float assistW = T.AirPitchAssist * (1f - stick * T.AirStickOverride);
                 float target = velPitch - InLeanFwd * Mathf.DegToRad(T.AirPitchRangeDeg);
-                float acc = T.AirPitchKp * Mathf.AngleDifference(pitch, target) - T.AirPitchKd * (pitchRate - trajRate);
-                state.ApplyTorque(rightFlat * acc * assistW * Inertia.X);
-                // After a manual rotation, releasing the stick stops the spin (relative to the arc).
+                float relRate = pitchRate - trajRate;
+                float err = Mathf.AngleDifference(pitch, target);
+                // Let go past halfway round a flip: finish it the way it's already turning instead of
+                // dragging it back (and don't dither when it's exactly upside down). Before that, or
+                // when over-rotated past the landing, it's pulled back the short way.
+                if (Mathf.Abs(err) > Mathf.DegToRad(160f) && Mathf.Sign(err) != Mathf.Sign(relRate) && Mathf.Abs(relRate) > 1f)
+                    err += Mathf.Tau * Mathf.Sign(relRate);
                 if (stick > 0.3f) _airManual = true;
-                if (_airManual) state.ApplyTorque(-rightFlat * (pitchRate - trajRate) * T.AirHoldDamp * (1f - stick) * Inertia.X);
+                // Arcade: let go part way round a flip and the rider carries the spin on round to the
+                // landing angle, rather than stopping it upside down.
+                bool finishing = T.AirFlipFinish > 0f && T.AirFlipRateDeg > 0f && _airManual && stick < 0.3f
+                                 && Mathf.Abs(err) > Mathf.DegToRad(60f) && Mathf.Sign(err) == Mathf.Sign(relRate);
+                FlipFinishing = finishing;
+                if (finishing)
+                {
+                    float keep = Mathf.DegToRad(T.AirFlipRateDeg) * 0.8f * T.AirFlipFinish;
+                    float maxAcc = T.AirPitchTorque / Inertia.X;
+                    float sustain = Mathf.Clamp((Mathf.Sign(err) * keep - relRate) * T.AirFlipResponse, -maxAcc, maxAcc);
+                    state.ApplyTorque(rightFlat * sustain * Inertia.X);
+                }
+                else
+                {
+                    float maxAssist = Mathf.Max(T.AirPitchTorque, 300f) / Inertia.X;
+                    float acc = Mathf.Clamp(T.AirPitchKp * err - T.AirPitchKd * relRate, -maxAssist, maxAssist);
+                    state.ApplyTorque(rightFlat * acc * assistW * Inertia.X);
+                    // After a manual rotation, releasing the stick stops the spin (relative to the arc).
+                    if (_airManual) state.ApplyTorque(-rightFlat * relRate * T.AirHoldDamp * (1f - stick) * Inertia.X);
+                }
                 if (T.AirFlipRateDeg > 0f)
                 {
                     // Flip control: the stick asks for a spin *rate*. The rider builds it up against the
@@ -406,7 +448,7 @@ public partial class DirtBike : RigidBody3D
                 }
                 // Direct rider input on top (works even with the assist off).
                 else state.ApplyTorque(-rightFlat * InLeanFwd * T.AirPitchTorque);
-                state.ApplyTorque(upNR * -InSteer * T.AirYawTorque);
+                state.ApplyTorque(upNR * -airSteer * T.AirYawTorque);
                 state.ApplyTorque(rightFlat * _wheelReactionTorque);
             }
 
@@ -422,7 +464,7 @@ public partial class DirtBike : RigidBody3D
         _frontBrakeScale = T.StoppieAssist > 0f ? Mathf.Lerp(1f, brakeScale, T.StoppieAssist) : 1f;
         _wheelReactionTorque = 0f;
         _wasGroundedLastTick = wheelsDown > 0;
-        if (wheelsDown > 0) _airManual = false;
+        if (wheelsDown > 0) { _airManual = false; FlipFinishing = false; }
 
         // ---- air time / landings
         if (Grounded)
@@ -470,6 +512,8 @@ public partial class DirtBike : RigidBody3D
     }
 
     private bool _wasAirborne;
+    /// <summary>True while the Arcade assist is carrying a released flip round to the landing angle.</summary>
+    public bool FlipFinishing { get; private set; }
     private bool _wasGroundedLastTick = true;
     private float _wheelReactionTorque;
     private float _rearBrakeNow;
@@ -574,6 +618,10 @@ public partial class DirtBike : RigidBody3D
         float surface = Terrain != null ? Terrain.GripAt(contact) : 1f;
         w.Grip = T.Grip * surface;
         float maxF = w.Grip * w.Load;
+        // Drive/brake grip: the driven tyre digs in for drive (DriveGrip) and keeps some of its
+        // dry-ground traction in mud (MudTraction), while side grip still drops in the mud.
+        float surfaceLong = Terrain != null && T.MudTraction > 0f ? Terrain.GripAt(contact, 1f - T.MudTraction) : surface;
+        float maxFLong = Mathf.Max(1e-3f, T.Grip * surfaceLong * w.Load * (isRear ? T.DriveGrip : 1f));
 
         // ---- lateral
         float latDenom = Mathf.Max(Mathf.Abs(vLong), T.LatLowSpeed) * Mathf.Tan(Mathf.DegToRad(T.LatPeakSlipDeg));
@@ -599,8 +647,8 @@ public partial class DirtBike : RigidBody3D
                 // Arcade assist: cap drive torque near what the tyre can put down. Any surplus
                 // spins the wheel up, so TC 1 = just under the grip limit, lower = more roost.
                 // Keep the grip the tyre is already using for cornering (friction circle).
-                float lat = Mathf.Min(Mathf.Abs(w.Fy), maxF * 0.95f);
-                float available = Mathf.Sqrt(Mathf.Max(0f, maxF * maxF - lat * lat * T.TractionControl));
+                float lat = Mathf.Min(Mathf.Abs(w.Fy), maxF * 0.95f) / Mathf.Max(maxF, 1e-3f);
+                float available = maxFLong * Mathf.Sqrt(Mathf.Max(0f, 1f - lat * lat * T.TractionControl));
                 float limit = available * r * (0.95f + 0.6f * (1f - T.TractionControl));
                 driveTorque = Mathf.Min(driveTorque, limit);
             }
@@ -608,7 +656,7 @@ public partial class DirtBike : RigidBody3D
             {
                 float slip = w.Omega * r - vLong;
                 float sr = slip / Mathf.Max(Mathf.Abs(vLong), T.SlipLowSpeed);
-                float f = Mathf.Clamp(sr / T.LongPeakSlip, -1f, 1f) * maxF;
+                float f = Mathf.Clamp(sr / T.LongPeakSlip, -1f, 1f) * maxFLong;
                 float before = slip;
                 w.Omega += (driveTorque - f * r) / T.WheelInertia * h;
                 // Don't let traction overshoot zero slip within a substep (stiff system).
@@ -625,7 +673,7 @@ public partial class DirtBike : RigidBody3D
         {
             float brake = InBrake * T.FrontBrakeForce * _frontBrakeScale;
             float lowSpeed = Mathf.Clamp(Mathf.Abs(vLong) / 0.5f, 0f, 1f);
-            fx = -Mathf.Sign(vLong) * Mathf.Min(brake, maxF * 0.98f) * lowSpeed;
+            fx = -Mathf.Sign(vLong) * Mathf.Min(brake, maxFLong * 0.98f) * lowSpeed;
             // brake hold at standstill
             if (InBrake > 0.2f && Mathf.Abs(vLong) < 0.5f) fx = Mathf.Clamp(-vLong * T.Mass * 0.5f / dt, -brake, brake);
             w.Omega = vLong / T.WheelRadius;
@@ -644,9 +692,9 @@ public partial class DirtBike : RigidBody3D
             fy = Mathf.Clamp(fy, -fyMax, fyMax);
         }
 
-        // ---- friction circle
-        float total = Mathf.Sqrt(fx * fx + fy * fy);
-        if (total > maxF && total > 1e-3f) { float s = maxF / total; fx *= s; fy *= s; }
+        // ---- friction circle (an ellipse when drive grip differs from side grip)
+        float total = maxF > 1e-3f ? Mathf.Sqrt(fx * fx / (maxFLong * maxFLong) + fy * fy / (maxF * maxF)) : 0f;
+        if (total > 1f) { fx /= total; fy /= total; }
         w.Fx = fx; w.Fy = fy;
 
         Vector3 tyre = wf * fx + side * fy;

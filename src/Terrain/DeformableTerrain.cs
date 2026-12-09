@@ -272,11 +272,12 @@ public partial class DeformableTerrain : Node3D
     public Vector3 Snap(Vector3 world) => new(world.X, HeightAt(world), world.Z);
 
     /// <summary>Surface grip multiplier at a point (1 = nominal).</summary>
-    public float GripAt(Vector3 world)
+    /// <param name="mudWeight">How much of the mud penalty applies (the bike's drive grip can keep some of the dry grip).</param>
+    public float GripAt(Vector3 world, float mudWeight = 1f)
     {
         float c = Data.SampleLayer(Data.Compaction, world);
         float g = Data.SampleLayer(Data.Grass, world);
-        float m = Data.SampleLayer(Data.Moisture, world);
+        float m = Data.SampleLayer(Data.Moisture, world) * mudWeight;
         float dirt = Mathf.Lerp(LooseGrip, PackedGrip, c);
         return Mathf.Lerp(Mathf.Lerp(dirt, GrassGrip, g), MudGrip, m);
     }

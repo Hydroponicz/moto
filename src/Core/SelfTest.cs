@@ -250,14 +250,16 @@ public partial class SelfTest : Node
                 Dbg.Execute("bike.launch");
                 await Wait(0.05);
                 bike.ApplyCentralImpulse(Vector3.Up * bike.Mass * 2.5f); // a bit more air than a test launch
-                float rotated = 0, worstLean = 0;
+                float rotated = 0, worstLean = 0, lastPitch = bike.PitchDeg;
                 for (int i = 0; i < 60; i++)
                 {
                     await Wait(0.02);
+                    // Count real rotation from the pitch angle (frame times vary, so rate × 0.02 drifts).
+                    rotated += Mathf.RadToDeg(Mathf.AngleDifference(Mathf.DegToRad(lastPitch), Mathf.DegToRad(bike.PitchDeg)));
+                    lastPitch = bike.PitchDeg;
                     if (!bike.Grounded)
                     {
                         bike.InLeanFwd = rotated < 330f ? -1f : 0f;
-                        rotated += Mathf.RadToDeg(bike.AngularVelocity.Dot(bike.GlobalBasis.X)) * 0.02f;
                         worstLean = Mathf.Max(worstLean, Mathf.Abs(bike.LeanDeg));
                     }
                     else if (i > 5) break;
@@ -307,12 +309,16 @@ public partial class SelfTest : Node
                 bike.InThrottle = 0f; bike.InBrake = 1f;
                 await Wait(1.5);
                 bike.InThrottle = 1f;
+                bike.Spray.ResetClodStats();
+                int maxClods = 0, maxLanded = 0;
                 float burnRoost = 0f;
                 for (int i = 0; i < 40; i++)
                 {
                     await Wait(0.05);
                     bike.Spray.Evaluate();
                     burnRoost = Mathf.Max(burnRoost, bike.Spray.RearRoost);
+                    maxClods = Math.Max(maxClods, bike.Spray.ClodCount);
+                    maxLanded = Math.Max(maxLanded, bike.Spray.LandedClods);
                 }
                 bike.InThrottle = 0f; bike.InBrake = 0f;
                 await Wait(0.5);
@@ -335,6 +341,9 @@ public partial class SelfTest : Node
                 Check(burnRoost > 0.6f, "wheelspin in mud throws roost");
                 Check(bike.Spray.MudCoatForTest > 0.02f, "mud builds up on the bike");
                 Check(puddle > 0.3f, "muddy ruts hold puddles");
+                Dbg.Log($"  clods: {maxClods} alive, {maxLanded} landed, worst {bike.Spray.WorstClodBelowGround * 100f:0.00} cm below ground");
+                Check(maxClods > 30 && maxLanded > 5, "roost throws clods that land");
+                Check(bike.Spray.WorstClodBelowGround < 0.01f, "clods never sink into the ground");
                 Check(!terrain.ShaderEnabled || terrain.SurfaceMaterial is ShaderMaterial, "terrain uses the mud shader");
 
                 // Digging through ruts bakes them into the terrain without losing volume.

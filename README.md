@@ -74,6 +74,9 @@ terrain.wet 4              soak the ground ahead of the bike into mud
 terrain.stamp mudpit       drop a mud pit
 spray.test 5               fire every tyre spray emitter for 5 s (check the look while parked)
 spray.wash                 clean the mud off the bike (spray.bike_mud sets it)
+spray.clear                remove clods lying around (watch spray.clods)
+bike.drive_grip 1.3        rear tyre grip for acceleration; bike.mud_traction = drive grip kept in mud
+bike.air_flip_finish 1     let go past halfway round a flip and it carries round to the landing
 terrain.shader 0           compare against the plain material (terrain.wet_roughness, puddle_* tune it)
 bike.air_flip_rate 450     full-stick flip spin (deg/s); air_flip_response = how fast it builds
 game.timescale 0.25        slow motion
