@@ -81,6 +81,7 @@ public partial class DirtBike : RigidBody3D
     private float _launchImpulse;
     private CollisionShape3D _bodyShape;
     private BikeVisual _visual;
+    public BikeVisual Visual => _visual;
     /// <summary>Roost, mud splash and dust thrown by the tyres (visual only).</summary>
     public WheelSpray Spray { get; private set; }
 
@@ -292,6 +293,18 @@ public partial class DirtBike : RigidBody3D
         if (Crashed) assist = 0f;
         float rollAcc = (T.LeanKp * (targetLean - roll) - T.LeanKd * rollRate) * assist;
         state.ApplyTorque(rollAxis * rollAcc * Inertia.Z);
+
+        // ---- turn-in assist (Arcade): drive the yaw rate straight to the rate the lean is heading
+        // for. Rolling the bike about its CoM swings the contact patches sideways and the loaded
+        // rear tyre kicks the nose the wrong way for a moment; this cancels that and sharpens turn-in.
+        if (T.TurnAssist > 0f && Front.Grounded && Rear.Grounded && !Crashed && !Burnout && speed > 3f)
+        {
+            float leadLean = Mathf.Lerp(roll, targetLean, T.TurnInLead);
+            float wantYaw = -g * Mathf.Tan(leadLean) / speed;          // + = left
+            float yawNow = state.AngularVelocity.Dot(upNR);
+            float fade = (1f - Mathf.Clamp(InRearBrake, 0f, 1f)) * Mathf.Clamp((speed - 3f) / 2f, 0f, 1f);
+            state.ApplyTorque(upNR * (wantYaw - yawNow) * T.TurnAssist * fade * Inertia.Y);
+        }
 
         // ---- yaw stability: damp rotation beyond what the steering geometry asks for
         // (stops throttle-on spin-outs; lower it for bigger slides).

@@ -80,6 +80,7 @@ public sealed class BikeTuning
     public float LowSpeedBalance = 1f;     // assist that keeps the bike up when stopped
     public float TurnInLead = 0.35f;       // 0..1 front steers toward the target lean before the bike gets there
     public float YawStability = 5f;        // 1/s damping of yaw beyond the steering geometry (anti spin-out)
+    public float TurnAssist = 0f;          // 1/s (Arcade): yaw follows the lean's turn rate right away (no wrong-way kick)
     public float LeanGripMargin = 0.95f;    // max lean = atan(grip × margin): <1 keeps turns inside the grip limit
 
     // Rider weight shift / air control
@@ -152,13 +153,15 @@ public sealed class BikeTuning
         DriveGrip = 1.3f;
         MudTraction = 0.5f;
         SoilDrag = 0.3f;
-        Grip = 1.7f;
+        Grip = 1.85f;
         FrontLatGrip = 1.1f;
         RearLatGrip = 1.0f;
-        LeanKp = 160f;
-        LeanKd = 22f;
+        LeanKp = 190f;
+        LeanKd = 24f;
         TurnInLead = 0.6f;
-        MaxLeanDeg = 55f;
+        TurnAssist = 20f;
+        MaxLeanDeg = 58f;
+        MaxSteerDeg = 36f;
         LeanGripMargin = 1.0f;
         HighSpeedSteerDeg = 10f;
         SteerRate = 8f;
@@ -248,6 +251,7 @@ public sealed class BikeTuning
         F("lean_kd", "Lean damping", () => LeanKd, v => LeanKd = v, 0, 60, 0.5f);
         F("low_speed_balance", "Low speed balance", () => LowSpeedBalance, v => LowSpeedBalance = v, 0, 1, 0.05f);
         F("turn_in_lead", "Turn-in lead", () => TurnInLead, v => TurnInLead = v, 0, 1, 0.05f, "Higher = sharper turn-in.");
+        F("turn_assist", "Turn-in assist", () => TurnAssist, v => TurnAssist = v, 0, 40, 0.5f, "Yaw follows the lean's turn rate at once (sharper, no wrong-way kick). 0 = raw physics.");
         F("yaw_stability", "Yaw stability", () => YawStability, v => YawStability = v, 0, 30, 0.5f, "Anti spin-out. Lower for bigger powerslides.");
         F("lean_grip_margin", "Lean grip margin", () => LeanGripMargin, v => LeanGripMargin = v, 0.3f, 1.5f, 0.05f, ">1 lets you lean past the grip limit (front washes out).");
 

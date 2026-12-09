@@ -46,6 +46,7 @@ public partial class BikeVisual : Node3D
     public void Bind(DirtBike bike)
     {
         _bike = bike;
+        Moto.DebugTools.Dbg.Watch("bike.visual", () => $"drop {_drop * 100f:0.0} cm  tyre gap F {TyreGap(false) * 100f:0.0} R {TyreGap(true) * 100f:0.0} cm", this);
         var plastic = Coated(Mat(new Color(0.95f, 0.35f, 0.08f), 0.4f), 0.55f);
         var dark = Mat(new Color(0.08f, 0.08f, 0.09f), 0.8f);
         var tyre = Coated(Mat(new Color(0.08f, 0.08f, 0.09f), 0.8f), 0.95f);
@@ -103,6 +104,88 @@ public partial class BikeVisual : Node3D
     private void AddBox(Vector3 size, Vector3 pos, Material m, float pitchDeg = 0f)
         => AddChild(new MeshInstance3D { Mesh = new BoxMesh { Size = size }, MaterialOverride = m, Position = pos, RotationDegrees = new Vector3(pitchDeg, 0, 0) });
 
+    // ------------------------------------------------------------------ wheel placement
+    // The physics casts its suspension rays straight down (lean removed), so the physics hub sits
+    // off the bike's centre plane when leaned. Drawn wheels stay in the frame: each hub moves only
+    // along the bike's up axis, at the height where the leaned tyre just touches the ground. A
+    // leaned bike sits lower than the vertical rays say, so if a tyre needs more than full
+    // extension the whole drawn bike drops instead (see WheelDrop).
+    private const float TyreTube = 0.045f;   // torus tube radius (MakeWheel)
+    private float _drop;
+
+    /// <summary>How far (m, along the bike's up axis) the drawn bike sits below the physics body to keep leaned tyres on the ground.</summary>
+    public float WheelDrop => _drop;
+
+    /// <summary>Gap (m) between the drawn tyre's lowest point and the ground at its contact; ~0 when grounded. For tests and the bike.visual watch.</summary>
+    public float TyreGap(bool rear)
+    {
+        var w = rear ? _bike.Rear : _bike.Front;
+        if (!w.Grounded) return 0f;
+        var wheel = rear ? _rearWheel : _frontWheel;
+        Vector3 hub = wheel.GlobalPosition;
+        Basis b = _bike.GlobalBasis.Orthonormalized();
+        Vector3 bx = (rear ? b : b * _fork.Basis).X;
+        float down = Mathf.Sqrt(Mathf.Max(0f, 1f - bx.Y * bx.Y));
+        return hub.Y - (_bike.T.WheelRadius - TyreTube) * down - TyreTube - w.Contact.Y;
+    }
+
+    /// <summary>World height the hub needs for this tyre (lowest point of the leaned wheel) to touch the ground.</summary>
+    private float TouchHeight(DirtBike.Wheel w, Vector3 axle)
+    {
+        float r = _bike.T.WheelRadius;
+        // Lowest point of a leaned wheel: (r - tube) along the wheel plane's own "down", then the tube.
+        float down = Mathf.Sqrt(Mathf.Max(0f, 1f - axle.Y * axle.Y));
+        return w.Contact.Y + (r - TyreTube) * down + TyreTube;
+    }
+
+    private void PlaceWheels(float dt)
+    {
+        var t = _bike.T;
+        Basis b = _bike.GlobalBasis.Orthonormalized();
+        Vector3 origin = _bike.GlobalPosition;
+        float full = t.MountHeight - t.SuspRest;          // hub y (bike-local) at full extension
+        bool upright = b.Y.Y > 0.25f;
+        _fork.Rotation = new Vector3(0, -_bike.SteerAngle, 0);
+        Vector3 frontAxle = (b * _fork.Basis).X;
+        // The front hub sits in the steered fork at a fixed fork-space z; only its height along the
+        // fork (= along the bike's up axis, no rake yet) moves.
+        float forkZ = _bike.Front.MountLocal.Z - _fork.Position.Z;
+        Vector3 forkHubBase = _fork.Position + _fork.Basis * new Vector3(0f, 0f, forkZ); // bike-local, y excluded below
+        forkHubBase.Y = 0f;
+
+        // Bike-local hub heights (before the drop) where each tyre would touch.
+        float yr = full + _bike.Rear.Compression, yf = full + _bike.Front.Compression;
+        float want = 0f;
+        if (upright)
+        {
+            if (_bike.Rear.Grounded)
+            {
+                float baseY = origin.Y + b.Z.Y * _bike.Rear.MountLocal.Z;
+                yr = (TouchHeight(_bike.Rear, b.X) - baseY) / b.Y.Y;
+                want = Mathf.Max(want, full - yr);
+            }
+            if (_bike.Front.Grounded)
+            {
+                float baseY = origin.Y + (b * forkHubBase).Y;
+                yf = (TouchHeight(_bike.Front, frontAxle) - baseY) / b.Y.Y;
+                want = Mathf.Max(want, full - yf);
+            }
+        }
+        want = Mathf.Clamp(want, 0f, 0.5f);
+        // Follow the lean closely; ease back up after it (takeoffs shouldn't pop).
+        _drop = Mathf.MoveToward(_drop, want, dt * (want > _drop ? 8f : 2f));
+        _drop = Mathf.Max(_drop, want - 0.01f);
+        Position = new Vector3(0f, -_drop, 0f);
+
+        float top = full + t.Travel + 0.02f;
+        yr = Mathf.Clamp(yr + _drop, full, top);
+        yf = Mathf.Clamp(yf + _drop, full, top);
+        _rearWheel.Position = new Vector3(0f, yr, _bike.Rear.MountLocal.Z);
+        _frontWheel.Position = new Vector3(0f, yf - _fork.Position.Y, forkZ);
+    }
+
+    public override void _ExitTree() => Moto.DebugTools.Dbg.RemoveOwner(this);
+
     public void SetRiderVisible(bool v) { if (_rider != null) _rider.Visible = v; }
 
     public override void _Process(double delta)
@@ -111,11 +194,7 @@ public partial class BikeVisual : Node3D
         float dt = (float)delta;
         var t = _bike.T;
 
-        // Rear hub follows suspension.
-        _rearWheel.Position = _bike.ToLocal(_bike.Rear.HubWorld);
-        // Front: steer the fork; wheel hub along fork in fork space.
-        _fork.Rotation = new Vector3(0, -_bike.SteerAngle, 0);
-        _frontWheel.Position = _fork.ToLocal(_bike.Front.HubWorld) * new Vector3(0, 1, 1);
+        PlaceWheels(dt);
 
         _bike.Front.SpinAngle += _bike.Front.Omega * dt;
         _bike.Rear.SpinAngle += _bike.Rear.Omega * dt;

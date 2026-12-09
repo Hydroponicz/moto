@@ -162,15 +162,18 @@ public partial class SelfTest : Node
             bike.InThrottle = 0.45f;
             await Wait(2.5);
             bike.InSteer = bike.InLeanSide = 1f;
-            float minSpeed = 99, yawSum = 0; int n = 0;
+            float minSpeed = 99, yawSum = 0; int n = 0; float worstGap = 0;
             for (int i = 0; i < 40; i++)
             {
                 await Wait(0.05);
                 if (i >= 10) { minSpeed = Mathf.Min(minSpeed, bike.SpeedMs); yawSum += bike.YawRateDeg; n++; }
+                if (i >= 10) worstGap = Mathf.Max(worstGap, Mathf.Max(Mathf.Abs(bike.Visual.TyreGap(true)), Mathf.Abs(bike.Visual.TyreGap(false))));
             }
             bike.InSteer = bike.InLeanSide = 0; bike.InThrottle = 0;
             Dbg.Log($"  full lock: avg yaw {yawSum / n:0}°/s, min speed {minSpeed * 3.6f:0} km/h, lean {bike.LeanDeg:0}°");
             Check(yawSum / n > 45f, "full-lock turn yaws > 45°/s at ~35 km/h");
+            Dbg.Log($"  leaned tyres: worst gap to ground {worstGap * 100f:0.0} cm, drawn bike lowered {bike.Visual.WheelDrop * 100f:0.0} cm");
+            Check(worstGap < 0.03f, "drawn tyres touch the ground when leaned");
             Check(minSpeed > 4f, "full-lock turn doesn't spin out");
 
             // Arcade tricks (only checked when the assists are on, i.e. the Arcade preset).

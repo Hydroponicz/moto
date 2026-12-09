@@ -75,6 +75,7 @@ terrain.stamp mudpit       drop a mud pit
 spray.test 5               fire every tyre spray emitter for 5 s (check the look while parked)
 spray.wash                 clean the mud off the bike (spray.bike_mud sets it)
 spray.clear                remove clods lying around (watch spray.clods)
+bike.turn_assist 20        turn-in sharpness (yaw follows the lean at once); 0 = raw physics
 bike.drive_grip 1.3        rear tyre grip for acceleration; bike.mud_traction = drive grip kept in mud
 bike.air_flip_finish 1     let go past halfway round a flip and it carries round to the landing
 terrain.shader 0           compare against the plain material (terrain.wet_roughness, puddle_* tune it)
