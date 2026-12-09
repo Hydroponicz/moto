@@ -1,3 +1,4 @@
+using System;
 using Godot;
 using Moto.Core;
 using Moto.DebugTools;
@@ -35,11 +36,22 @@ public partial class TerraformTool : Node3D
     public float PackRate = 1.5f;
     public float WaterRate = 0.8f;   // moisture per second at the brush centre (Create / 4)
 
-    public float Stockpile = 40f;        // m³ of loose dirt on hand
+    public float Stockpile = 200f;       // m³ of loose dirt on hand (dig to collect more)
     public float StockpileCapacity = 400f;
     public bool InfiniteDirt;
 
     public TerraformOp CurrentOp { get; private set; }
+
+    /// <summary>Set while you're trying to dump/fill with an empty stockpile, or dig with a full one (HUD warning, red ring).</summary>
+    public string StockWarning { get; private set; } = "";
+    private float _warnTime;
+
+    private void Warn(string msg)
+    {
+        if (_warnTime <= 0f) GameInput.Rumble(0.15f, 0.25f, 0.12f);
+        StockWarning = msg;
+        _warnTime = 0.6f;
+    }
     public float FlattenTarget { get; private set; }
 
     private float _yaw = 0f, _pitch = Mathf.DegToRad(50f), _dist = 28f;
@@ -160,25 +172,40 @@ public partial class TerraformTool : Node3D
         Camera.GlobalTransform = new Transform3D(Basis.LookingAt(Cursor - camPos, Vector3.Up), camPos);
     }
 
+    // build.hold: hold a tool at the cursor for a while without touching the pad (tests, repeatable piles).
+    private TerraformOp _holdOp;
+    private float _holdTime, _holdAmount = 1f;
+
+    private bool Holding(TerraformOp op, string action) => _holdTime > 0f ? _holdOp == op : GameInput.Held(action);
+
     private void ApplyTools(float dt)
     {
         float dig = GameInput.Strength(GameInput.ToolDig);
         float dump = GameInput.Strength(GameInput.ToolDump);
+        _warnTime -= dt;
+        if (_warnTime <= 0f) StockWarning = "";
+        if (_holdTime > 0f)
+        {
+            _holdTime -= dt;
+            dig = _holdOp == TerraformOp.Dig ? _holdAmount : 0f;
+            dump = _holdOp == TerraformOp.Dump ? _holdAmount : 0f;
+        }
         CurrentOp = TerraformOp.None;
 
-        if (GameInput.Held(GameInput.ToolFlatten))
+        if (Holding(TerraformOp.Flatten, GameInput.ToolFlatten))
         {
             if (!_flattenLatched) { FlattenTarget = Cursor.Y; _flattenLatched = true; }
             float net = Terrain.Flatten(Cursor, Radius, FlattenTarget, FlattenRate * Strength, dt, InfiniteDirt ? 1e9f : Stockpile);
             AddStock(net);
+            if (!InfiniteDirt && Stockpile < 0.01f && Terrain.HeightAt(Cursor) < FlattenTarget - 0.05f) Warn("OUT OF DIRT: can't fill. Dig somewhere to refill the stockpile.");
             CurrentOp = TerraformOp.Flatten;
             return;
         }
         _flattenLatched = false;
 
-        if (GameInput.Held(GameInput.ToolSmooth)) { Terrain.Smooth(Cursor, Radius, SmoothRate * Strength, dt); CurrentOp = TerraformOp.Smooth; return; }
-        if (GameInput.Held(GameInput.ToolPack)) { Terrain.Pack(Cursor, Radius, PackRate * Strength, dt); CurrentOp = TerraformOp.Pack; return; }
-        if (GameInput.Held(GameInput.ToolWater)) { Terrain.Wet(Cursor, Radius, WaterRate * Strength, dt); CurrentOp = TerraformOp.Water; return; }
+        if (Holding(TerraformOp.Smooth, GameInput.ToolSmooth)) { Terrain.Smooth(Cursor, Radius, SmoothRate * Strength, dt); CurrentOp = TerraformOp.Smooth; return; }
+        if (Holding(TerraformOp.Pack, GameInput.ToolPack)) { Terrain.Pack(Cursor, Radius, PackRate * Strength, dt); CurrentOp = TerraformOp.Pack; return; }
+        if (Holding(TerraformOp.Water, GameInput.ToolWater)) { Terrain.Wet(Cursor, Radius, WaterRate * Strength, dt); CurrentOp = TerraformOp.Water; return; }
 
         if (dig > 0.01f)
         {
@@ -188,12 +215,14 @@ public partial class TerraformTool : Node3D
                 float v = Terrain.Dig(Cursor, Radius, DigRate * Strength * dig, dt);
                 AddStock(Mathf.Min(v, room));
             }
+            else Warn("STOCKPILE FULL: dump some dirt first.");
             CurrentOp = TerraformOp.Dig;
         }
         else if (dump > 0.01f)
         {
             float used = Terrain.Dump(Cursor, Radius, DumpRate * Strength * dump, dt, InfiniteDirt ? 1e9f : Stockpile);
             AddStock(-used);
+            if (!InfiniteDirt && Stockpile < 0.01f) Warn("OUT OF DIRT: dig somewhere to refill the stockpile.");
             CurrentOp = TerraformOp.Dump;
         }
     }
@@ -217,6 +246,7 @@ public partial class TerraformTool : Node3D
             TerraformOp.Water => new Color(0.2f, 0.45f, 1f),
             _ => new Color(1, 1, 1, 0.9f),
         };
+        if (StockWarning != "") c = new Color(1f, 0.15f, 0.15f);
         _ring.SurfaceBegin(Mesh.PrimitiveType.Lines, _ringMat);
         void Circle(float r, Color col)
         {
@@ -261,6 +291,12 @@ public partial class TerraformTool : Node3D
         Dbg.Float("build.smooth_rate", "Smooth rate", () => SmoothRate, v => SmoothRate = v, 0.1f, 30f, 0.25f, null, this, persist: true);
         Dbg.Float("build.pack_rate", "Pack rate", () => PackRate, v => PackRate = v, 0.1f, 10f, 0.1f, null, this, persist: true);
         Dbg.Float("build.water_rate", "Water rate", () => WaterRate, v => WaterRate = v, 0.05f, 5f, 0.05f, "Hold Create (4) to soak the ground into mud.", this, persist: true);
+        Dbg.Command("build.hold", "<dig|dump|flatten|smooth|pack|water> <seconds> [amount 0..1]", "Hold a tool at the build cursor for a while (build mode).", a =>
+        {
+            if (a.Length < 2 || !Enum.TryParse(a[0], true, out TerraformOp op)) { Dbg.Error("usage: build.hold <op> <seconds> [amount]"); return; }
+            _holdOp = op; _holdTime = Dbg.ParseFloat(a[1]); _holdAmount = a.Length > 2 ? Mathf.Clamp(Dbg.ParseFloat(a[2]), 0f, 1f) : 1f;
+        }, this);
+        Dbg.Watch("build.pile", () => Active ? $"height here {Terrain.HeightAt(Cursor):0.00} m  slope {Mathf.RadToDeg(Mathf.Acos(Mathf.Clamp(Terrain.Data.VertexNormal(Mathf.RoundToInt(Terrain.Data.ToGrid(Cursor).X), Mathf.RoundToInt(Terrain.Data.ToGrid(Cursor).Y)).Y, -1, 1))):0}°" : "-", this);
         Dbg.Command("build.flatten_target", "<height>", "Set the flatten target height manually.", a => { FlattenTarget = Dbg.ParseFloat(a[0]); _flattenLatched = true; }, this);
         Dbg.Watch("build.cursor", () => Active ? $"{Cursor.X:0.0}, {Cursor.Y:0.00}, {Cursor.Z:0.0}" : "-", this);
         Dbg.Watch("build.surface", () =>

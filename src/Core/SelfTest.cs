@@ -117,6 +117,28 @@ public partial class SelfTest : Node
             Check(Math.Abs(dumped - dug) < 1e-3, "dump consumes exactly the stockpile");
             Check(Math.Abs(v2 - v0) < 0.01 * dug + 1e-3, "slumping conserves volume");
 
+            // Build mode: a held dump builds height until the stockpile runs out, then says so.
+            {
+                var build = Game.Build;
+                float stock0 = build.Stockpile; bool inf0 = build.InfiniteDirt;
+                Game.SetMode(GameMode.Build);
+                build.Cursor = terrain.Snap(new Vector3(60, 0, 20));
+                float h0 = terrain.HeightAt(build.Cursor);
+                build.InfiniteDirt = false;
+                build.Stockpile = 60f;
+                Dbg.Execute("build.hold dump 12");
+                bool warned = false;
+                for (int i = 0; i < 110; i++) { await Wait(0.1); warned |= build.StockWarning != ""; }
+                float pile = terrain.HeightAt(build.Cursor) - h0;
+                Dbg.Log($"  build pile: {pile:0.00} m from 60 m³, stockpile now {build.Stockpile:0.0} m³, warned={warned}");
+                Check(pile > 1.5f && build.Stockpile < 0.01f, "held dump piles up the stockpile");
+                Check(warned, "build mode warns when the stockpile runs out");
+                build.Stockpile = stock0; build.InfiniteDirt = inf0;
+                Game.SetMode(GameMode.Ride);
+                bike.PlayerControlled = false;
+                bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanFwd = bike.InLeanSide = bike.InRearBrake = 0;
+            }
+
             // Ride over a stamped kicker -> should get airborne
             bike.TeleportTo(new Vector3(40, 0, 20), Basis.Identity);   // facing -Z
             await Wait(0.5);

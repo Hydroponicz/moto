@@ -87,10 +87,11 @@ public partial class GameHud : CanvasLayer
             _mode.Text = "BUILD";
             string stock = Build.InfiniteDirt ? "∞" : $"{Build.Stockpile:0.0}/{Build.StockpileCapacity:0} m³";
             _main.Text = $"Dirt {stock}   ·   Ø {Build.Radius * 2:0.0} m   ·   power {Build.Strength:0.0}x" + (Build.CurrentOp != TerraformOp.None ? $"   ·   {Build.CurrentOp.ToString().ToUpper()}" : "");
+            if (Build.StockWarning != "") Flash(Build.StockWarning, 0.3);
             _rpm.Visible = false;
             _hint.Text = pad
-                ? "L-stick move · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · D-pad size/power · △ ride · touchpad debug"
-                : "Mouse aim · WASD move · MMB/QE orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · [ ] size · -/= power · Tab ride · ` debug";
+                ? "L-stick move · R-stick orbit · L1/R1 zoom · R2 dig (+dirt) · L2 dump (−dirt) · □ smooth · ✕ flatten · ○ pack · D-pad size/power · △ ride · touchpad debug"
+                : "Mouse aim · WASD move · MMB/QE orbit · wheel zoom · LMB dig (+dirt) · RMB dump (−dirt) · 1 smooth · 2 flatten · 3 pack · [ ] size · -/= power · Tab ride · ` debug";
         }
         else if (Bike != null)
         {
