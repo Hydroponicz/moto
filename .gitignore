@@ -1,0 +1,17 @@
+# Godot 4
+.godot/
+/android/
+*.translation
+
+# .NET
+bin/
+obj/
+*.csproj.user
+*.user
+.vs/
+.idea/
+.vscode/
+
+# Exports
+/export/
+/build/

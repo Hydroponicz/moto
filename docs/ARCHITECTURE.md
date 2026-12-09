@@ -1,0 +1,71 @@
+# Architecture notes
+
+## Terrain: custom heightfield for the plot, not Terrain3D
+
+Terrain3D is an excellent plugin for large, hand-sculpted worlds. This game has different needs.
+
+| Need | Custom heightfield | Terrain3D |
+|---|---|---|
+| Edits every frame while digging, with collision updated right away | Each chunk rebuilds its mesh and trimesh collider in about 1–2 ms, and a brush only touches a few chunks | Supports runtime editing, but it's built around editor sculpting. Regenerating collision during play is coarser and harder to control. |
+| Exact soil volume accounting (an excavator can't create dirt) | Every brush returns the m³ it moved, and the self test checks that nothing is lost | You'd have to wrap its API yourself |
+| Extra per-vertex soil layers (compaction, grass, later moisture) that affect tyre grip and slumping | Plain `byte[]` arrays sitting next to the heights | Control maps are meant for texturing, not simulation |
+| Calling it from C# | Native C#, no marshalling | It's a GDExtension, so C# goes through `Call("…")` with strings and no typed API |
+| Size | A track plot is a few hundred metres across | Built for kilometres |
+
+So the playable plot uses `DeformableTerrain`. Terrain3D is still a good choice for the **scenery around the plot** (distant hills, farmland), which never changes. If you install it later, let it surround the plot and blend at the edges. `TerrainData` is pure data and isn't tied to any node, so it could even push the plot's heights into a Terrain3D region if we ever want one unified look.
+
+### Data model
+
+`TerrainData` stores one value per vertex in three layers:
+
+- `Height` in metres
+- `Compaction` from 0 (loose) to 255 (hard-packed)
+- `Grass` from 0 to 255
+
+Mesh, collision and height queries all split each cell into the same two triangles, along the diagonal from (x+1, z) to (x, z+1). That means `SampleHeight` returns exactly the surface the bike drives on.
+
+### Soil rules
+
+- **Dig and dump** loosen the soil they touch.
+- **Pack** raises compaction and lets the soil settle slightly.
+- **Slumping** relaxes any pair of neighbouring vertices whose height difference is steeper than the angle of repose. The repose angle blends from 34° for loose soil to 68° for packed soil. Soil only moves between vertices, so total volume is conserved.
+- **Tyres** pack the soil and wear the grass away over time. These changes are batched into rebuilds at about 8 Hz so riding doesn't rebuild chunks every tick. Ruts are optional (`terrain.ruts`).
+
+## Bike physics
+
+The bike is a single `RigidBody3D` plus two raycast wheels. Everything happens in `_IntegrateForces` at 120 Hz.
+
+- **Suspension rays** cast along the bike's up axis with the lean removed, so the suspension keeps working mid-corner.
+- **Where forces act.** Normal and lateral forces are applied at a virtual contact patch on the leaned bike's centre plane, which gives real bike balance: equilibrium at tan(lean) = v²/(gR). `TireForceLift` moves that patch up toward the centre of mass to soften it. Drive and brake forces use their own height (`TireForceLiftLong`), so weight transfer, wheelies and nose dives stay strong.
+- **Steering.** The stick sets a target lean, capped at atan(grip × margin). A PD controller reaches that lean, and the front wheel steers to the angle that matches the *actual* lean at the current speed. The result is coordinated turns that stay inside the grip limit. Below about 2 m/s it blends to direct steering.
+- **Rear wheel.** It integrates its own angular velocity in 8 substeps against the slip-ratio tyre force. Traction assist caps drive torque near the grip limit; lower it for roost and powerslides.
+- **Gearbox.** Shifts are based on road speed (allowing about 25 % slip), so wheelspin doesn't trigger upshifts.
+
+Every tunable lives in `BikeTuning` and is registered as a persistent `bike.*` cvar.
+
+## Debug system contract
+
+**Every feature registers its debug surface through `Dbg`. Nothing talks to the console UI directly.**
+
+```csharp
+Dbg.Float("bike.grip", "Tyre grip", () => T.Grip, v => T.Grip = v, 0.2f, 3f, 0.05f, help, owner: this, persist: true);
+Dbg.Action("terrain.pack_all", "Pack entire plot", () => ..., help, this);
+Dbg.Command("terrain.save", "[name]", help, args => ..., this, trainer: true, label: "Quick save track");
+Dbg.Watch("bike.speed", () => $"{SpeedMs * 3.6f:0} km/h", this);
+// and in _ExitTree:
+Dbg.RemoveOwner(this);
+```
+
+- The **name prefix** decides which trainer tab an entry appears in. `category:` overrides it (for example, "Bike tuning").
+- `persist: true` includes the value in `cvars.save` and `cvars.load`. Use it for tuning, not for transient state.
+- Gameplay must read input through `GameInput.*`, never `Input.*`. When the console is open, `GameInput.Blocked` is set and gameplay sees neutral input.
+
+## Input
+
+All bindings are defined in code in `GameInput.DefineActions()`, which keeps them in one place and makes a rebinding menu easy later. Godot 4.5 and newer use SDL3 for gamepads, so the DualSense's touchpad click works as `JoyButton.Touchpad`. If Steam Input is turned on for the game, Steam may present the pad as an Xbox controller. The bindings still work, but the touchpad toggle then falls back to L3+R3.
+
+## Physics settings
+
+- Jolt Physics, 120 Hz ticks, and physics interpolation on.
+- Anything moved in `_Process` (cameras, the build cursor) sets `PhysicsInterpolationMode = Off`.
+- Collision layers are defined in `PhysicsLayers`.

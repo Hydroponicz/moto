@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using Godot;
+using Moto.Bike;
+using Moto.DebugTools;
+using Moto.Terrain;
+
+namespace Moto.Core;
+
+/// <summary>
+/// Scripted smoke test of the core systems. Run from the console ("selftest.run") or headless:
+///   godot --headless --path . -- --selftest --no-cvars
+/// Exits with code 0 on success, 1 on failure when started from the command line.
+/// </summary>
+public partial class SelfTest : Node
+{
+    public Main Game;
+    private readonly List<string> _failures = new();
+    private bool _running;
+
+    public override void _Ready()
+    {
+        Dbg.Action("selftest.run", "Run self test", () => _ = Run(false), "Drives the bike and edits terrain automatically, then reports.", this);
+        if (Array.IndexOf(OS.GetCmdlineUserArgs(), "--selftest") >= 0)
+            _ = Run(true);
+    }
+
+    public override void _ExitTree() => Dbg.RemoveOwner(this);
+
+    private async Task Wait(double seconds) => await ToSignal(GetTree().CreateTimer(seconds, false, true), SceneTreeTimer.SignalName.Timeout);
+
+    private void Check(bool ok, string what)
+    {
+        if (ok) Dbg.Log($"  PASS  {what}");
+        else { Dbg.Error($"  FAIL  {what}"); _failures.Add(what); }
+    }
+
+    private static void Trace(DirtBike b) =>
+        Dbg.Log($"    t: v={b.SpeedMs * 3.6f:0.0} lean={b.LeanDeg:0.0}/{b.TargetLeanDeg:0.0} steer={Mathf.RadToDeg(b.SteerAngle):0.0} yaw={Mathf.RadToDeg(b.GlobalRotation.Y):0} G{b.Gear} rpm={b.Rpm:0} F[{b.Front.Grounded} {b.Front.Load:0} fy={b.Front.Fy:0}] R[{b.Rear.Grounded} {b.Rear.Load:0} fx={b.Rear.Fx:0} fy={b.Rear.Fy:0} sr={b.Rear.SlipRatio:0.00}]");
+
+    private async Task Run(bool quitAfter)
+    {
+        if (_running) return;
+        _running = true;
+        _failures.Clear();
+        DirtBike bike = Game.Bike;
+        DeformableTerrain terrain = Game.Terrain;
+        Dbg.Log("=== SELF TEST ===");
+
+        try
+        {
+            Game.SetMode(GameMode.Ride);
+            bike.PlayerControlled = false;
+            bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanFwd = bike.InLeanSide = bike.InRearBrake = 0;
+            bike.TeleportTo(new Vector3(18, 0, 55), Basis.Identity); // clear straight, facing -Z
+            await Wait(1.5);
+
+            float ground = terrain.HeightAt(bike.GlobalPosition);
+            Dbg.Log($"  rest: y={bike.GlobalPosition.Y:0.00} ground={ground:0.00} F={bike.Front.Compression:0.000} R={bike.Rear.Compression:0.000} lean={bike.LeanDeg:0.0}");
+            Check(bike.Front.Grounded && bike.Rear.Grounded, "bike rests on both wheels");
+            Check(!bike.Crashed, "bike not crashed at rest");
+            Check(bike.Front.Compression > 0.02f && bike.Rear.Compression < bike.T.Travel, "suspension sag within travel");
+            Check(Mathf.Abs(bike.LeanDeg) < 5f, "bike stays upright when stopped");
+
+            // Straight-line acceleration
+            Vector3 start = bike.GlobalPosition;
+            bike.InThrottle = 1f;
+            await Wait(4.0);
+            float speed4 = bike.SpeedMs;
+            Dbg.Log($"  after 4s: {speed4 * 3.6f:0.0} km/h, rear load {bike.Rear.Load:0} N, front {bike.Front.Load:0} N");
+            Check(speed4 > 10.5f, "accelerates (>38 km/h in 4 s on grass)");
+            await Wait(3.0);
+            float speed = bike.SpeedMs;
+            float dist = (bike.GlobalPosition - start).Length();
+            Dbg.Log($"  after 7s full throttle: {speed * 3.6f:0.0} km/h, {dist:0.0} m, gear {bike.Gear}, rpm {bike.Rpm:0}, pitch-up wheelie check F.grounded={bike.Front.Grounded}");
+            Check(bike.Gear >= 2, "auto gearbox upshifts");
+            Check(!bike.Crashed, "no crash under acceleration");
+
+            // Braking
+            bike.InThrottle = 0f; bike.InBrake = 1f;
+            await Wait(2.5);
+            Dbg.Log($"  after braking: {bike.SpeedMs * 3.6f:0.0} km/h");
+            Check(Mathf.Abs(bike.SpeedMs) < 3f, "brakes to (near) stop");
+            bike.InBrake = 0f;
+
+            // Turn: steer right at speed, expect lean right and yaw right.
+            bike.TeleportTo(new Vector3(-60, 0, 60), Basis.FromEuler(new Vector3(0, Mathf.Pi * 0.5f, 0)));
+            await Wait(1.0);
+            bike.InThrottle = 0.6f;
+            for (int i = 0; i < 8; i++) { await Wait(0.25); Trace(bike); }
+            float yaw0 = bike.GlobalRotation.Y;
+            bike.InSteer = 0.5f; bike.InLeanSide = 0.5f;
+            for (int i = 0; i < 6; i++) { await Wait(0.25); Trace(bike); }
+            float yawDelta = Mathf.AngleDifference(yaw0, bike.GlobalRotation.Y);
+            Dbg.Log($"  turning: speed {bike.SpeedMs * 3.6f:0.0} km/h lean {bike.LeanDeg:0.0}° (target {bike.TargetLeanDeg:0.0}°) yaw change {Mathf.RadToDeg(yawDelta):0}°");
+            Check(bike.LeanDeg > 3f, "leans into a right turn");
+            Check(yawDelta < -0.2f, "yaws right when steering right");
+            Check(!bike.Crashed, "no crash while turning");
+            bike.InSteer = bike.InLeanSide = 0; bike.InThrottle = 0; bike.InBrake = 1;
+            await Wait(1.5);
+            bike.InBrake = 0;
+
+            // Terrain: dig then dump the same amount; total volume should match.
+            Vector3 p = new(60, 0, -40);
+            double v0 = terrain.Data.TotalVolume();
+            float dug = 0;
+            for (int i = 0; i < 60; i++) dug += terrain.Dig(p, 3f, 1f, 1f / 60f);
+            double v1 = terrain.Data.TotalVolume();
+            Dbg.Log($"  dug {dug:0.000} m³, volume delta {v0 - v1:0.000} m³");
+            Check(dug > 0.5f && Math.Abs((v0 - v1) - dug) < 0.01 * dug + 1e-3, "dig volume accounting");
+            float dumped = 0;
+            for (int i = 0; i < 200 && dumped < dug - 1e-4f; i++) dumped += terrain.Dump(p, 3f, 1f, 1f / 60f, dug - dumped);
+            await Wait(1.0); // let it slump
+            double v2 = terrain.Data.TotalVolume();
+            Dbg.Log($"  dumped {dumped:0.000} m³, net volume change {v2 - v0:0.0000} m³");
+            Check(Math.Abs(dumped - dug) < 1e-3, "dump consumes exactly the stockpile");
+            Check(Math.Abs(v2 - v0) < 0.01 * dug + 1e-3, "slumping conserves volume");
+
+            // Ride over a stamped kicker -> should get airborne
+            bike.TeleportTo(new Vector3(40, 0, 20), Basis.Identity);   // facing -Z
+            await Wait(0.5);
+            Dbg.Execute("terrain.stamp kicker 1.2");                  // 6 m ahead of the bike
+            bike.TeleportTo(new Vector3(40, 0, 55), Basis.Identity);
+            await Wait(1.0);
+            bike.InThrottle = 1f;
+            float maxAir = 0;
+            float lipSpeed = 0;
+            for (int i = 0; i < 80; i++)
+            {
+                await Wait(0.1);
+                if (i % 4 == 0) Dbg.Log($"    k: z={bike.GlobalPosition.Z:0.0} y={bike.GlobalPosition.Y:0.00} ground={terrain.HeightAt(bike.GlobalPosition):0.00} air={bike.AirTime:0.00} crashed={bike.Crashed}");
+                if (bike.AirTime > maxAir) { maxAir = bike.AirTime; if (lipSpeed == 0) lipSpeed = bike.SpeedMs; }
+            }
+            Dbg.Log($"  kicker: takeoff speed {lipSpeed * 3.6f:0} km/h, ended at z={bike.GlobalPosition.Z:0}");
+            bike.InThrottle = 0;
+            Dbg.Log($"  max air time on kicker run: {maxAir:0.00}s, crashed={bike.Crashed}");
+            Check(maxAir > 0.3f, "gets airborne off a kicker");
+
+            // Console smoke
+            Dbg.Execute("bike.grip 1.3; bike.grip; cvars.diff bike.; cvars.reset bike.");
+            Check(Mathf.IsEqualApprox(bike.T.Grip, 1.15f), "cvar set/reset via console");
+        }
+        catch (Exception e)
+        {
+            _failures.Add("exception: " + e);
+            Dbg.Error(e.ToString());
+        }
+
+        bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanSide = 0;
+        bike.PlayerControlled = true;
+        Dbg.Log(_failures.Count == 0 ? "=== SELF TEST PASSED ===" : $"=== SELF TEST FAILED ({_failures.Count}) ===\n  " + string.Join("\n  ", _failures));
+        _running = false;
+        if (quitAfter) GetTree().Quit(_failures.Count == 0 ? 0 : 1);
+    }
+}

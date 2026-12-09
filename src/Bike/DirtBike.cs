@@ -1,0 +1,562 @@
+using System;
+using Godot;
+using Moto.Core;
+using Moto.DebugTools;
+using Moto.Terrain;
+
+namespace Moto.Bike;
+
+/// <summary>
+/// Raycast-suspension dirt bike on a RigidBody3D.
+///
+/// Model overview (all in _IntegrateForces, 120 Hz):
+///  * Two wheels, each a ray along the bike's "pitch-only up" axis (ignores lean, so the
+///    suspension keeps working mid-corner). Spring/damper with separate bump/rebound + bump stop.
+///  * Tyres: slip-angle lateral force and slip-ratio longitudinal force, combined in a
+///    friction circle, scaled by the terrain's surface grip (loose/packed/grass).
+///  * Rear wheel has its own angular velocity driven by an engine torque curve through a
+///    5-speed box with auto clutch, so wheelspin, roost, lock-ups and powerslides emerge.
+///  * Balance: a PD controller holds the physically correct lean angle for the current
+///    speed and steer angle (atan(v²·tan δ / g·L)). Rider weight shift adds pitch torque;
+///    in the air the stick pitches/whips the bike.
+///  * Crashes: body contact at high tilt or a big impulse → bail, auto reset to last safe spot.
+///
+/// Godot convention: forward is -Z, right is +X, up is +Y.
+/// </summary>
+public partial class DirtBike : RigidBody3D
+{
+    public sealed class Wheel
+    {
+        public string Name;
+        public Vector3 MountLocal;
+        public bool Grounded;
+        public float Compression, PrevCompression;
+        public float Omega;          // rad/s
+        public float SpinAngle;      // for visuals
+        public Vector3 Contact, Normal;
+        public float Load, Fx, Fy, VLong, VLat, SlipRatio, SlipAngleDeg, Grip;
+        public Vector3 HubWorld;     // for visuals
+    }
+
+    public readonly BikeTuning T = new();
+    public readonly Wheel Front = new() { Name = "front" };
+    public readonly Wheel Rear = new() { Name = "rear" };
+    public DeformableTerrain Terrain;
+
+    // Input (set in _PhysicsProcess from GameInput, or by AI later)
+    public bool PlayerControlled = true;
+    public float InThrottle, InBrake, InRearBrake, InSteer, InLeanFwd, InLeanSide;
+
+    // State
+    public float SteerAngle;          // rad, + = right
+    public int Gear = 1;
+    public float Rpm;
+    public float SpeedMs;             // forward speed
+    public float LeanDeg, TargetLeanDeg;
+    public bool Grounded => Front.Grounded || Rear.Grounded;
+    public float AirTime { get; private set; }
+    public float LastAirTime { get; private set; }
+    public bool Crashed { get; private set; }
+    public bool Frozen;
+    public bool DrawDebug;
+    public float BestAirTime;
+    public float TopSpeed;
+
+    private float _shiftTimer, _shiftCooldown, _crashTimer, _safeTimer;
+    private Transform3D _safeXform;
+    private bool _resetPending;
+    private Transform3D _resetXform;
+    private float _launchImpulse;
+    private CollisionShape3D _bodyShape;
+    private BikeVisual _visual;
+
+    public event Action<float> Landed;      // air time
+    public event Action Bailed;
+
+    public override void _Ready()
+    {
+        CollisionLayer = PhysicsLayers.Vehicles;
+        CollisionMask = PhysicsLayers.Terrain | PhysicsLayers.Props | PhysicsLayers.Vehicles;
+        ContactMonitor = true;
+        MaxContactsReported = 8;
+        CanSleep = false;
+        ContinuousCd = true;
+        CenterOfMassMode = CenterOfMassModeEnum.Custom;
+        AngularDampMode = DampMode.Replace;
+        ApplyPhysicalTuning();
+
+        // Body collider sits above the wheels: only touches the ground in a crash or a huge bottom-out.
+        _bodyShape = new CollisionShape3D { Shape = new BoxShape3D { Size = new Vector3(0.36f, 0.55f, 1.25f) }, Position = new Vector3(0, 0.12f, 0) };
+        AddChild(_bodyShape);
+        // Rider torso/head for crash detection.
+        AddChild(new CollisionShape3D { Shape = new SphereShape3D { Radius = 0.22f }, Position = new Vector3(0, 1.05f, 0.1f) });
+
+        _visual = new BikeVisual();
+        AddChild(_visual);
+        _visual.Bind(this);
+
+        _safeXform = GlobalTransform;
+        T.Register(this, ApplyPhysicalTuning);
+        RegisterDebug();
+    }
+
+    public override void _ExitTree() => Dbg.RemoveOwner(this);
+
+    public void ApplyPhysicalTuning()
+    {
+        Mass = T.Mass;
+        CenterOfMass = new Vector3(0, T.ComHeight, 0);
+        Inertia = T.Inertia * (T.Mass / 185f);
+        AngularDamp = T.AngularDamp;
+        float half = T.Wheelbase * 0.5f;
+        Front.MountLocal = new Vector3(0, T.MountHeight, -half);
+        Rear.MountLocal = new Vector3(0, T.MountHeight, half);
+    }
+
+    // ================================================================== input
+
+    public override void _PhysicsProcess(double delta)
+    {
+        if (!PlayerControlled) return;
+        bool alive = !Crashed;
+        InThrottle = alive ? GameInput.Strength(GameInput.Throttle) : 0f;
+        float brake = alive ? GameInput.Strength(GameInput.Brake) : 0f;
+        InBrake = brake;
+        InRearBrake = alive ? Mathf.Max(GameInput.Strength(GameInput.RearBrake), brake * (1f - T.BrakeFrontBias)) : 0f;
+        InSteer = alive ? GameInput.Axis(GameInput.SteerLeft, GameInput.SteerRight) : 0f;
+        InLeanFwd = alive ? GameInput.Axis(GameInput.LeanBack, GameInput.LeanForward) : 0f;
+        InLeanSide = InSteer;
+
+        if (!T.AutoShift)
+        {
+            if (GameInput.Pressed(GameInput.ShiftUp)) ShiftTo(Gear + 1);
+            if (GameInput.Pressed(GameInput.ShiftDown)) ShiftTo(Gear - 1);
+        }
+        if (GameInput.Pressed(GameInput.ResetBike)) ResetToSafe();
+    }
+
+    // ================================================================== physics
+
+    public override void _IntegrateForces(PhysicsDirectBodyState3D state)
+    {
+        float dt = state.Step;
+        if (_resetPending)
+        {
+            state.Transform = _resetXform;
+            state.LinearVelocity = Vector3.Zero;
+            state.AngularVelocity = Vector3.Zero;
+            _resetPending = false;
+            Crashed = false;
+            Front.Omega = Rear.Omega = 0;
+            Front.Compression = Rear.Compression = Front.PrevCompression = Rear.PrevCompression = 0;
+            AirTime = 0;
+            _wasAirborne = false;
+            Gear = 1;
+            Rpm = T.IdleRpm;
+            _visual?.SetRiderVisible(true);
+            ResetPhysicsInterpolation();
+            return;
+        }
+        if (Frozen)
+        {
+            state.LinearVelocity = Vector3.Zero;
+            state.AngularVelocity = Vector3.Zero;
+            return;
+        }
+
+        var xf = state.Transform;
+        var b = xf.Basis.Orthonormalized();
+        Vector3 fwd = -b.Z, up = b.Y;
+        Vector3 rightFlat = fwd.Cross(Vector3.Up);
+        rightFlat = rightFlat.LengthSquared() < 1e-3f ? b.X : rightFlat.Normalized();
+        Vector3 upNR = rightFlat.Cross(fwd).Normalized(); // bike up with lean removed
+        Vector3 com = state.CenterOfMass;                  // offset from origin, global orientation
+
+        SpeedMs = state.LinearVelocity.Dot(fwd);
+        _lastSurfaceGrip = Rear.Grounded ? Rear.Grip / Mathf.Max(T.Grip, 0.01f) : _lastSurfaceGrip;
+        float speed = Mathf.Abs(SpeedMs);
+        TopSpeed = Mathf.Max(TopSpeed, speed);
+
+        // ---- balance & steering
+        // The stick asks for a lean angle (capped by what the tyres can hold). The front wheel
+        // then steers to match the bike's *actual* lean for the current speed, like a real
+        // rider's counter-steer settles into a coordinated turn. Below ~2 m/s it blends to
+        // direct steering so you can still turn around slowly.
+        Vector3 upNow = b.Y;
+        float roll = Mathf.Atan2(upNow.Dot(rightFlat), upNow.Dot(upNR));
+        LeanDeg = Mathf.RadToDeg(roll);
+        const float g = 9.81f;
+        float gripLean = Mathf.Atan(Mathf.Max(0.2f, T.Grip * _lastSurfaceGrip * T.LeanGripMargin));
+        float maxLean = Mathf.Min(Mathf.DegToRad(T.MaxLeanDeg), gripLean);
+        float targetLean = InSteer * maxLean * Mathf.Clamp((speed - 1f) / 4f, 0f, 1f);
+        TargetLeanDeg = Mathf.RadToDeg(targetLean);
+
+        float maxSteer = Mathf.DegToRad(Mathf.Lerp(T.MaxSteerDeg, T.HighSpeedSteerDeg, Mathf.Clamp(speed / T.SteerSpeedFalloff, 0, 1)));
+        float leanSteer = Mathf.Atan(Mathf.Tan(roll) * g * T.Wheelbase / Mathf.Max(speed * speed, 0.01f));
+        float directSteer = InSteer * maxSteer;
+        float blend = Mathf.Clamp((speed - 2f) / 3f, 0f, 1f);
+        float wantSteer = Mathf.Clamp(Mathf.Lerp(directSteer, leanSteer, blend), -maxSteer, maxSteer);
+        if (Crashed) wantSteer = 0f;
+        SteerAngle = Mathf.MoveToward(SteerAngle, wantSteer, T.SteerRate * dt);
+        Vector3 frontFwd = fwd.Rotated(upNR, -SteerAngle);
+
+        // ---- engine
+        float drive = UpdateEngine(dt);
+
+        // ---- wheels
+        var space = state.GetSpaceState();
+        var exclude = new Godot.Collections.Array<Rid> { GetRid() };
+        SimWheel(state, space, exclude, Front, xf, b, upNR, frontFwd, com, 0f, dt, isRear: false);
+        SimWheel(state, space, exclude, Rear, xf, b, upNR, fwd, com, drive, dt, isRear: true);
+
+        // ---- aero / rolling resistance
+        Vector3 v = state.LinearVelocity;
+        state.ApplyCentralForce(-v * v.Length() * T.AeroDrag);
+
+        // ---- lean controller
+        float rollRate = state.AngularVelocity.Dot(fwd);
+        float assist = Grounded ? 1f : T.AirRollAssist;
+        if (Grounded && speed < 3f) assist = Mathf.Max(assist, T.LowSpeedBalance);
+        if (Crashed) assist = 0f;
+        float rollAcc = (T.LeanKp * (targetLean - roll) - T.LeanKd * rollRate) * assist;
+        state.ApplyTorque(fwd * rollAcc * Inertia.Z);
+
+        // ---- rider weight shift / air control
+        if (!Crashed)
+        {
+            if (Grounded)
+            {
+                state.ApplyTorque(-rightFlat * InLeanFwd * T.GroundPitchTorque);
+            }
+            else
+            {
+                state.ApplyTorque(-rightFlat * InLeanFwd * T.AirPitchTorque);
+                state.ApplyTorque(upNR * -InSteer * T.AirYawTorque);
+            }
+        }
+
+        // ---- air time / landings
+        if (Grounded)
+        {
+            if (_wasAirborne && AirTime > 0.1f)
+            {
+                LastAirTime = AirTime;
+                BestAirTime = Mathf.Max(BestAirTime, LastAirTime);
+                if (LastAirTime > 0.35f && !Crashed)
+                {
+                    GameInput.Rumble(0.4f, Mathf.Clamp(LastAirTime * 0.5f, 0.2f, 1f), 0.12f + LastAirTime * 0.05f);
+                    Landed?.Invoke(LastAirTime);
+                }
+            }
+            AirTime = 0f;
+        }
+        else AirTime += dt;
+        _wasAirborne = !Grounded;
+
+        // ---- test launch
+        if (_launchImpulse > 0)
+        {
+            state.ApplyCentralImpulse((fwd * 0.8f + Vector3.Up * 0.6f).Normalized() * _launchImpulse);
+            _launchImpulse = 0;
+        }
+
+        CheckCrash(state, up);
+
+        // ---- safe respawn point
+        _safeTimer -= dt;
+        if (_safeTimer <= 0 && Front.Grounded && Rear.Grounded && !Crashed && Mathf.Abs(LeanDeg) < 25f && up.Dot(Vector3.Up) > 0.85f)
+        {
+            _safeXform = new Transform3D(Basis.LookingAt(new Vector3(fwd.X, 0, fwd.Z).Normalized(), Vector3.Up), xf.Origin);
+            _safeTimer = 0.5f;
+        }
+
+        if (DrawDebug)
+        {
+            Vector3 comW = xf.Origin + com;
+            DebugDraw.Cross(comW, 0.15f, Colors.Magenta);
+            DebugDraw.Ray(comW, state.LinearVelocity * 0.1f, Colors.Cyan);
+            DebugDraw.Ray(comW, upNR * 0.8f, new Color(0.4f, 0.4f, 1f));
+            DebugDraw.Ray(comW, up * 0.8f, Colors.Blue);
+        }
+    }
+
+    private bool _wasAirborne;
+    private float _lastSurfaceGrip = 1f;
+
+    private void SimWheel(PhysicsDirectBodyState3D state, PhysicsDirectSpaceState3D space, Godot.Collections.Array<Rid> exclude,
+        Wheel w, Transform3D xf, Basis b, Vector3 upNR, Vector3 heading, Vector3 com, float driveTorque, float dt, bool isRear)
+    {
+        Vector3 mountRel = b * w.MountLocal;
+        Vector3 mount = xf.Origin + mountRel;
+        Vector3 down = -upNR;
+        float rayLen = T.SuspRest + T.WheelRadius;
+        w.PrevCompression = w.Compression;
+
+        var query = PhysicsRayQueryParameters3D.Create(mount, mount + down * rayLen, PhysicsLayers.Drivable, exclude);
+        var hit = space.IntersectRay(query);
+
+        if (hit.Count == 0)
+        {
+            w.Grounded = false;
+            w.Load = w.Fx = w.Fy = 0;
+            w.Compression = Mathf.MoveToward(w.Compression, 0, dt * 2f);
+            // free wheel: slowly spin down; the rear still gets engine torque (revving in the air)
+            if (isRear) w.Omega = Mathf.Max(0f, w.Omega + (driveTorque - Mathf.Sign(w.Omega) * (InRearBrake * T.RearBrakeTorque + 2f)) / T.WheelInertia * dt);
+            else w.Omega *= 1f - Mathf.Min(1f, (0.3f + InBrake * 20f) * dt);
+            w.HubWorld = mount + down * (T.SuspRest - w.Compression);
+            return;
+        }
+
+        Vector3 contact = hit["position"].AsVector3();
+        Vector3 n = hit["normal"].AsVector3();
+        float dist = (contact - mount).Length();
+        float comp = rayLen - dist;
+        w.Compression = comp;
+        w.Grounded = true;
+        w.Contact = contact;
+        w.Normal = n;
+        w.HubWorld = mount + down * (T.SuspRest - Mathf.Min(comp, T.Travel));
+
+        // ---- suspension
+        float compVel = (comp - w.PrevCompression) / dt;
+        float k = T.SpringK * (isRear ? 1f : T.FrontSpringScale);
+        float spring = k * Mathf.Min(comp, T.Travel);
+        float damp = compVel * (compVel > 0 ? T.BumpDamping : T.ReboundDamping);
+        float stop = comp > T.Travel ? T.BumpStopK * (comp - T.Travel) : 0f;
+        float susp = Mathf.Max(0f, spring + damp + stop);
+        w.Load = susp;
+
+        // Where forces act: the tyre patch of a *leaned* bike lies on the bike's centre plane,
+        // below the CoM. Putting both the normal force and the tyre forces there gives the real
+        // balance (tan(lean) = v²/gR) so the lean controller only has to stabilise, not fight.
+        // TireForceLift raises that point toward the CoM to make the bike less twitchy.
+        Vector3 contactRel = contact - xf.Origin;
+        Vector3 local = b.Inverse() * contactRel;
+        Vector3 comLocal = b.Inverse() * com;
+        local.X = comLocal.X;
+        Vector3 longLocal = local;
+        local.Y = Mathf.Lerp(local.Y, comLocal.Y, T.TireForceLift);
+        longLocal.Y = Mathf.Lerp(longLocal.Y, comLocal.Y, T.TireForceLiftLong);
+        Vector3 applyRel = b * local;          // lateral + normal forces (roll behaviour)
+        Vector3 applyLongRel = b * longLocal;  // drive/brake forces (pitch: weight transfer, wheelies, dive)
+        state.ApplyForce(upNR * susp, applyRel);
+
+        // ---- tyre frame
+        Vector3 wf = (heading - n * heading.Dot(n)).Normalized();
+        Vector3 side = wf.Cross(n).Normalized();
+        Vector3 vel = state.LinearVelocity + state.AngularVelocity.Cross(contactRel - com);
+        float vLong = vel.Dot(wf), vLat = vel.Dot(side);
+        w.VLong = vLong; w.VLat = vLat;
+
+        float surface = Terrain != null ? Terrain.GripAt(contact) : 1f;
+        w.Grip = T.Grip * surface;
+        float maxF = w.Grip * w.Load;
+
+        // ---- lateral
+        float latDenom = Mathf.Max(Mathf.Abs(vLong), T.LatLowSpeed) * Mathf.Tan(Mathf.DegToRad(T.LatPeakSlipDeg));
+        float latGrip = isRear ? T.RearLatGrip : T.FrontLatGrip;
+        float fy = -Mathf.Clamp(vLat / latDenom, -1f, 1f) * maxF * latGrip;
+        w.SlipAngleDeg = Mathf.RadToDeg(Mathf.Atan2(vLat, Mathf.Max(Mathf.Abs(vLong), 0.5f)));
+
+        // ---- longitudinal
+        float fx;
+        if (isRear)
+        {
+            const int sub = 8;
+            float h = dt / sub, sum = 0f;
+            float brakeT = InRearBrake * T.RearBrakeTorque;
+            float r = T.WheelRadius;
+            if (driveTorque > 0f && T.TractionControl > 0f)
+            {
+                // Arcade assist: cap drive torque near what the tyre can put down. Any surplus
+                // spins the wheel up, so TC 1 = just under the grip limit, lower = more roost.
+                float limit = maxF * r * (0.95f + 0.6f * (1f - T.TractionControl));
+                driveTorque = Mathf.Min(driveTorque, limit);
+            }
+            for (int i = 0; i < sub; i++)
+            {
+                float slip = w.Omega * r - vLong;
+                float sr = slip / Mathf.Max(Mathf.Abs(vLong), T.SlipLowSpeed);
+                float f = Mathf.Clamp(sr / T.LongPeakSlip, -1f, 1f) * maxF;
+                float before = slip;
+                w.Omega += (driveTorque - f * r) / T.WheelInertia * h;
+                // Don't let traction overshoot zero slip within a substep (stiff system).
+                float after = w.Omega * r - vLong;
+                if (Mathf.Sign(before) != Mathf.Sign(after) && Mathf.Abs(driveTorque) < 1e-3f) w.Omega = vLong / r;
+                float dec = brakeT / T.WheelInertia * h;
+                w.Omega = Mathf.Abs(w.Omega) <= dec ? 0f : w.Omega - Mathf.Sign(w.Omega) * dec;
+                sum += f;
+            }
+            fx = sum / sub;
+            w.SlipRatio = (w.Omega * r - vLong) / Mathf.Max(Mathf.Abs(vLong), 1f);
+        }
+        else
+        {
+            float brake = InBrake * T.FrontBrakeForce;
+            float lowSpeed = Mathf.Clamp(Mathf.Abs(vLong) / 0.5f, 0f, 1f);
+            fx = -Mathf.Sign(vLong) * Mathf.Min(brake, maxF * 0.98f) * lowSpeed;
+            // brake hold at standstill
+            if (InBrake > 0.2f && Mathf.Abs(vLong) < 0.5f) fx = Mathf.Clamp(-vLong * T.Mass * 0.5f / dt, -brake, brake);
+            w.Omega = vLong / T.WheelRadius;
+            w.SlipRatio = 0f;
+        }
+        fx -= vLong * T.RollingResistance;
+
+        // ---- friction circle
+        float total = Mathf.Sqrt(fx * fx + fy * fy);
+        if (total > maxF && total > 1e-3f) { float s = maxF / total; fx *= s; fy *= s; }
+        w.Fx = fx; w.Fy = fy;
+
+        Vector3 tyre = wf * fx + side * fy;
+        state.ApplyForce(side * fy, applyRel);
+        state.ApplyForce(wf * fx, applyLongRel);
+
+        // ---- terrain feedback (packing, grass wear, ruts)
+        float slipSpeed = Mathf.Abs(vLat) + (isRear ? Mathf.Abs(w.Omega * T.WheelRadius - vLong) : 0f);
+        Terrain?.ApplyWheel(contact, w.Load, slipSpeed, dt);
+
+        if (DrawDebug)
+        {
+            DebugDraw.Line(mount, contact, comp > T.Travel ? Colors.Red : Colors.Yellow);
+            DebugDraw.Ray(contact, n * 0.4f, Colors.White);
+            DebugDraw.Arrow(contact, contact + tyre / 1500f, isRear ? Colors.OrangeRed : Colors.LimeGreen);
+            DebugDraw.Ray(contact, wf * 0.5f, Colors.Gray);
+        }
+    }
+
+    private float UpdateEngine(float dt)
+    {
+        float ratio = T.TotalRatio(Gear);
+        float wheelRpm = Rear.Omega * 60f / Mathf.Tau;
+        float fromWheel = wheelRpm * ratio;
+        float clutchFloor = T.IdleRpm + InThrottle * (T.ClutchRpm - T.IdleRpm);
+        float targetRpm = Mathf.Max(fromWheel, clutchFloor);
+        Rpm = Mathf.Lerp(Rpm, Mathf.Min(targetRpm, T.Redline + 200f), 1f - Mathf.Exp(-dt * 25f));
+
+        _shiftTimer -= dt;
+        _shiftCooldown -= dt;
+        if (T.AutoShift && _shiftCooldown <= 0 && Grounded)
+        {
+            // Use wheel rpm, but cap it near road speed so big wheelspin doesn't cause upshifts
+            // (normal driving slip of ~10-15% still counts).
+            float roadWheelRpm = Mathf.Max(0f, SpeedMs) / T.WheelRadius * 60f / Mathf.Tau;
+            float roadRpm = Mathf.Min(fromWheel, roadWheelRpm * ratio * 1.25f);
+            if (roadRpm > T.ShiftUpRpm && Gear < T.GearRatios.Length) ShiftTo(Gear + 1);
+            else if (roadRpm < T.ShiftDownRpm && Gear > 1)
+            {
+                // only downshift if the lower gear wouldn't over-rev
+                float lower = roadWheelRpm * T.TotalRatio(Gear - 1);
+                if (lower < T.ShiftUpRpm - 800f) ShiftTo(Gear - 1);
+            }
+        }
+
+        if (_shiftTimer > 0 || Crashed) return 0f;
+        if (fromWheel >= T.Redline) return 0f; // limiter
+
+        if (InThrottle > 0.02f)
+            return T.EngineTorque(Rpm) * InThrottle * ratio * T.DriveEfficiency;
+
+        // engine braking (closed throttle)
+        if (fromWheel > T.IdleRpm)
+            return -T.EngineBrake * (fromWheel / T.Redline) * ratio;
+        return 0f;
+    }
+
+    private void ShiftTo(int gear)
+    {
+        gear = Mathf.Clamp(gear, 1, T.GearRatios.Length);
+        if (gear == Gear) return;
+        Gear = gear;
+        _shiftTimer = T.ShiftTime;
+        _shiftCooldown = 0.35f;
+    }
+
+    private void CheckCrash(PhysicsDirectBodyState3D state, Vector3 up)
+    {
+        if (Crashed)
+        {
+            _crashTimer -= state.Step;
+            if (_crashTimer <= 0) ResetToSafe();
+            return;
+        }
+        if (!T.CrashEnabled) return;
+        int n = state.GetContactCount();
+        if (n == 0) return;
+        float tilt = Mathf.RadToDeg(Mathf.Acos(Mathf.Clamp(up.Dot(Vector3.Up), -1f, 1f)));
+        float impulse = 0f;
+        for (int i = 0; i < n; i++) impulse = Mathf.Max(impulse, state.GetContactImpulse(i).Length());
+        if (tilt > T.CrashTiltDeg || impulse > T.CrashImpulse)
+            Crash(tilt > T.CrashTiltDeg ? $"tipped over ({tilt:0}°)" : $"impact {impulse:0} N·s");
+    }
+
+    public void Crash(string reason)
+    {
+        if (Crashed) return;
+        Crashed = true;
+        _crashTimer = T.CrashResetDelay;
+        _visual?.SetRiderVisible(false);
+        GameInput.Rumble(1f, 1f, 0.35f);
+        Dbg.Log($"BAIL: {reason}");
+        Bailed?.Invoke();
+    }
+
+    // ================================================================== commands
+
+    public void ResetToSafe() => TeleportTo(_safeXform.Origin, _safeXform.Basis);
+
+    public void TeleportTo(Vector3 position, Basis facing)
+    {
+        // Lift above the terrain so the wheels start just touching.
+        float ground = Terrain?.HeightAt(position) ?? position.Y;
+        var flatFwd = -facing.Z; flatFwd.Y = 0;
+        if (flatFwd.LengthSquared() < 1e-4f) flatFwd = Vector3.Forward;
+        _resetXform = new Transform3D(Basis.LookingAt(flatFwd.Normalized(), Vector3.Up), new Vector3(position.X, ground + T.SuspRest + T.WheelRadius - T.MountHeight + 0.05f, position.Z));
+        _resetPending = true;
+        _safeXform = _resetXform;
+    }
+
+    public Transform3D SafeTransform => _safeXform;
+
+    private void RegisterDebug()
+    {
+        Dbg.Action("bike.reset", "Reset to last safe spot", ResetToSafe, "Same as Create/R.", this);
+        Dbg.Action("bike.set_safe_here", "Set safe spot here", () => _safeXform = GlobalTransform, null, this);
+        Dbg.Action("bike.launch", "Launch (test jump)", () => _launchImpulse = T.Mass * 9f, "Fling the bike forward and up to test landings.", this);
+        Dbg.Action("bike.flip", "Flip over (test crash)", () =>
+        {
+            var xf = GlobalTransform;
+            TeleportTo(xf.Origin, xf.Basis);
+            _resetXform = new Transform3D(_resetXform.Basis.Rotated(-_resetXform.Basis.Z.Normalized(), Mathf.Pi * 0.6f), _resetXform.Origin + Vector3.Up);
+        }, null, this);
+        Dbg.Bool("bike.frozen", "Freeze bike", () => Frozen, v => Frozen = v, "Hold the bike in place (handy for inspecting suspension).", this);
+        Dbg.Bool("bike.debug_draw", "Draw forces", () => DrawDebug, v => DrawDebug = v, "Suspension rays, contact normals, tyre forces, CoM, velocity.", this, persist: true);
+        Dbg.Bool("bike.player_control", "Player controlled", () => PlayerControlled, v => { PlayerControlled = v; if (!v) InThrottle = InBrake = InSteer = 0; }, null, this);
+        Dbg.Command("bike.gear", "<n>", "Force a gear.", a => ShiftTo(Dbg.ParseInt(a[0])), this);
+        Dbg.Command("bike.throttle", "<0..1>", "Hold a fixed throttle (disables player control). 'bike.player_control 1' to undo.", a =>
+        {
+            PlayerControlled = false; InThrottle = Mathf.Clamp(Dbg.ParseFloat(a[0]), 0, 1);
+        }, this);
+        Dbg.Command("bike.teleport", "<x> <z> [yawDeg]", "Teleport the bike.", a =>
+        {
+            float yaw = a.Length > 2 ? Mathf.DegToRad(Dbg.ParseFloat(a[2])) : 0f;
+            TeleportTo(new Vector3(Dbg.ParseFloat(a[0]), 0, Dbg.ParseFloat(a[1])), Basis.FromEuler(new Vector3(0, yaw, 0)));
+        }, this);
+        Dbg.Action("bike.clear_records", "Clear top speed / best air", () => { TopSpeed = 0; BestAirTime = 0; }, null, this);
+        Dbg.Command("bike.state", "", "Dump full wheel/engine state to the log.", _ =>
+        {
+            foreach (var w in new[] { Front, Rear })
+                Dbg.Log($"{w.Name}: grounded={w.Grounded} comp={w.Compression:0.000} load={w.Load:0} Fx={w.Fx:0} Fy={w.Fy:0} vLong={w.VLong:0.00} vLat={w.VLat:0.00} slipR={w.SlipRatio:0.00} slipA={w.SlipAngleDeg:0.0}° omega={w.Omega:0.0} grip={w.Grip:0.00}");
+            Dbg.Log($"engine: gear {Gear} rpm {Rpm:0} throttle {InThrottle:0.00} | speed {SpeedMs * 3.6f:0.0} km/h lean {LeanDeg:0.0}° target {TargetLeanDeg:0.0}° steer {Mathf.RadToDeg(SteerAngle):0.0}°");
+        }, this, trainer: true, label: "Dump state to log");
+
+        Dbg.Watch("bike.speed", () => $"{SpeedMs * 3.6f,6:0.0} km/h  (top {TopSpeed * 3.6f:0})", this);
+        Dbg.Watch("bike.engine", () => $"G{Gear} {Rpm,6:0} rpm  thr {InThrottle:0.00}", this);
+        Dbg.Watch("bike.lean", () => $"{LeanDeg,5:0.0}° → {TargetLeanDeg,5:0.0}°  steer {Mathf.RadToDeg(SteerAngle),5:0.0}°", this);
+        Dbg.Watch("bike.susp", () => $"F {Front.Compression:0.00}{(Front.Grounded ? "" : "*")}  R {Rear.Compression:0.00}{(Rear.Grounded ? "" : "*")}", this);
+        Dbg.Watch("bike.load", () => $"F {Front.Load,5:0} N  R {Rear.Load,5:0} N", this);
+        Dbg.Watch("bike.rear_slip", () => $"ratio {Rear.SlipRatio,5:0.00}  angle {Rear.SlipAngleDeg,5:0.0}°", this);
+        Dbg.Watch("bike.grip", () => $"F {Front.Grip:0.00}  R {Rear.Grip:0.00}", this);
+        Dbg.Watch("bike.air", () => Grounded ? $"last {LastAirTime:0.00}s  best {BestAirTime:0.00}s" : $"AIR {AirTime:0.00}s", this);
+        Dbg.Watch("bike.state", () => Crashed ? "CRASHED" : Frozen ? "frozen" : PlayerControlled ? "ok" : "AI/fixed input", this);
+    }
+}
