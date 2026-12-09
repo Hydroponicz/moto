@@ -11,7 +11,7 @@ Each step ships with its own debug commands, trainer entries, watches and, where
 - [x] Debug trainer and console, watch HUD, debug draw, self test
 - [x] Handling presets: Arcade (default: wheelies, stoppies, donuts, manual flips, forgiving landings) and Sim
 - [x] Tyre ruts, berms and roost on a 10 cm detail layer; moisture and mud; Water brush
-- [ ] Mud visuals: wet sheen (shader roughness), puddles, mud spray particles and mud on the bike
+- [x] Mud visuals: terrain shader (wet sheen, glossy patches, puddles in ruts), roost/splash/dust particles, mud coat on the bike
 - [ ] Your feel-tuning pass on a real PS5 pad (use `cvars.diff bike.` to bake the results in)
 
 ## 2. The excavator

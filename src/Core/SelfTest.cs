@@ -281,6 +281,8 @@ public partial class SelfTest : Node
                 bike.InThrottle = 0.5f;
                 await Wait(2.5);
                 float firmSpeed = bike.SpeedMs;
+                bike.Spray.Evaluate();
+                float firmRoost = bike.Spray.RearRoost, firmSplash = bike.Spray.RearSplash + bike.Spray.FrontSplash, firmDust = bike.Spray.RearDust;
                 bike.InThrottle = 0f; bike.InBrake = 1f;
                 await Wait(1.5);
                 bike.InBrake = 0f;
@@ -290,11 +292,14 @@ public partial class SelfTest : Node
                 await Wait(1.0);
                 bike.InThrottle = 0.5f;
                 float maxSink = 0, maxMud = 0;
+                float mudSplash = 0f;
                 for (int i = 0; i < 50; i++)
                 {
                     await Wait(0.05);
                     maxSink = Mathf.Max(maxSink, bike.Rear.Sink);
                     maxMud = Mathf.Max(maxMud, bike.Rear.Mud);
+                    bike.Spray.Evaluate();
+                    mudSplash = Mathf.Max(mudSplash, bike.Spray.FrontSplash);
                 }
                 float mudSpeed = bike.SpeedMs;
                 float rutAfterRide = terrain.DeepestRut();
@@ -302,7 +307,13 @@ public partial class SelfTest : Node
                 bike.InThrottle = 0f; bike.InBrake = 1f;
                 await Wait(1.5);
                 bike.InThrottle = 1f;
-                await Wait(2.0);
+                float burnRoost = 0f;
+                for (int i = 0; i < 40; i++)
+                {
+                    await Wait(0.05);
+                    bike.Spray.Evaluate();
+                    burnRoost = Mathf.Max(burnRoost, bike.Spray.RearRoost);
+                }
                 bike.InThrottle = 0f; bike.InBrake = 0f;
                 await Wait(0.5);
                 double vol1 = terrain.Data.TotalVolume();
@@ -313,6 +324,18 @@ public partial class SelfTest : Node
                 Check(mudSpeed < firmSpeed * 0.9f, "mud slows the bike down");
                 Check(rutAfterBurnout > rutAfterRide + 0.02f, "wheelspin digs deeper");
                 Check(Math.Abs(vol1 - vol0) < 1e-3, "tyre deformation conserves soil volume");
+
+                // Spray and surface look.
+                float puddle = terrain.MaxPuddle();
+                Dbg.Log($"  spray: firm roost {firmRoost:0.00} splash {firmSplash:0.00} dust {firmDust:0.00}; mud splash {mudSplash:0.00}; burnout roost {burnRoost:0.00}; " +
+                        $"bike mud coat {bike.Spray.MudCoatForTest:0.00}; max puddle {puddle:0.00}; surface {terrain.SurfaceMaterial?.GetType().Name}");
+                Check(firmRoost < 0.15f && firmSplash < 0.05f, "no roost or splash when cruising on firm dry ground");
+                Check(firmDust > 0.05f, "dry dirt raises dust");
+                Check(mudSplash > 0.3f, "riding through mud splashes");
+                Check(burnRoost > 0.6f, "wheelspin in mud throws roost");
+                Check(bike.Spray.MudCoatForTest > 0.02f, "mud builds up on the bike");
+                Check(puddle > 0.3f, "muddy ruts hold puddles");
+                Check(!terrain.ShaderEnabled || terrain.SurfaceMaterial is ShaderMaterial, "terrain uses the mud shader");
 
                 // Digging through ruts bakes them into the terrain without losing volume.
                 double vRut0 = terrain.Data.TotalVolume();

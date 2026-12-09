@@ -37,6 +37,8 @@ public partial class DirtBike : RigidBody3D
         public float Load, Fx, Fy, VLong, VLat, SlipRatio, SlipAngleDeg, Grip;
         public Vector3 HubWorld;     // for visuals
         public float Sink, Mud;      // soil feedback from the terrain (last tick)
+        public float Loose, GrassCover; // soil under the tyre: 1 = fresh loose dirt; grass 0..1
+        public float Spin;           // m/s the tyre surface slips over the ground (wheelspin / lock-up)
         public Vector2 RutSlope;     // gradient of the rut/berm detail under the tyre
     }
 
@@ -79,6 +81,8 @@ public partial class DirtBike : RigidBody3D
     private float _launchImpulse;
     private CollisionShape3D _bodyShape;
     private BikeVisual _visual;
+    /// <summary>Roost, mud splash and dust thrown by the tyres (visual only).</summary>
+    public WheelSpray Spray { get; private set; }
 
     public event Action<float> Landed;      // air time
     public event Action Bailed;
@@ -105,6 +109,9 @@ public partial class DirtBike : RigidBody3D
         _visual = new BikeVisual();
         AddChild(_visual);
         _visual.Bind(this);
+        Spray = new WheelSpray();
+        AddChild(Spray);
+        Spray.Bind(this, _visual);
 
         _safeXform = GlobalTransform;
         T.Register(this, ApplyPhysicalTuning);
@@ -651,10 +658,11 @@ public partial class DirtBike : RigidBody3D
 
         // ---- terrain feedback (packing, grass wear, ruts)
         float slipSpeed = Mathf.Abs(vLat) + (isRear ? Mathf.Abs(w.Omega * T.WheelRadius - vLong) : 0f);
+        w.Spin = Mathf.Abs(w.Omega * T.WheelRadius - vLong);
         if (Terrain != null)
         {
             var soil = Terrain.ApplyWheel(contact, wf, w.Load, vLong, isRear ? Mathf.Abs(w.Omega * T.WheelRadius - vLong) : 0f, isRear, dt);
-            w.Sink = soil.Sink; w.Mud = soil.Moisture;
+            w.Sink = soil.Sink; w.Mud = soil.Moisture; w.Loose = soil.Loose; w.GrassCover = soil.Grass;
         }
 
         if (DrawDebug)

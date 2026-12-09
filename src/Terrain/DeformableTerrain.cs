@@ -67,6 +67,17 @@ public partial class DeformableTerrain : Node3D
     public float MudReposeDeg = 40f;      // rut walls in mud slump to this angle
     public float DetailViewDistance = 50f;
 
+    // Surface shader (cvars). Puddles form where muddy ground sits in a rut.
+    public bool ShaderEnabled = true;
+    public float PuddleMoisture = 0.6f;   // moisture where puddles start to form
+    public float PuddleDepth = 0.035f;    // rut depth (m) for a full puddle
+    public float WetRoughness = 0.7f;
+    public float WetDarken = 0.12f;
+    public float MudBumps = 0.35f;
+    public float GlossPatches = 0.4f;
+    public float PuddleRoughness = 0.14f;
+    public float RippleStrength = 0.05f;
+
     public TerrainView View = TerrainView.Normal;
     public TerrainData Data { get; private set; }
 
@@ -77,6 +88,7 @@ public partial class DeformableTerrain : Node3D
     private ushort[] _quadDirty, _lazyQuadDirty; // which detail tiles of a hi-res chunk need redrawing
     private double _lazyTimer;
     private StandardMaterial3D _texturedMat, _debugMat;
+    private ShaderMaterial _shaderMat;
     private readonly Random _rng = new();
 
     // Slump region: area recently touched by brushes that may still be settling.
@@ -95,6 +107,7 @@ public partial class DeformableTerrain : Node3D
     public override void _Ready()
     {
         _texturedMat = MakeTexturedMaterial();
+        _shaderMat = MakeShaderMaterial(_texturedMat.AlbedoTexture);
         _debugMat = new StandardMaterial3D { VertexColorUseAsAlbedo = true, Roughness = 1f };
         Generate(Seed);
         RegisterDebug();
@@ -543,6 +556,8 @@ public partial class DeformableTerrain : Node3D
     {
         public float Sink;      // m the tyre is pressing in on this pass (drives rolling resistance)
         public float Moisture;  // 0..1
+        public float Loose;     // 0 = hard pack, 1 = fresh loose dirt (for spray / dust)
+        public float Grass;     // 0..1
     }
 
     /// <summary>Bake tyre detail into the base heights (exact) before a brush or stamp changes them.</summary>
@@ -571,6 +586,8 @@ public partial class DeformableTerrain : Node3D
         float m = Data.SampleLayer(Data.Moisture, contact);
         float gr = Data.SampleLayer(Data.Grass, contact);
         r.Moisture = m;
+        r.Loose = 1f - c;
+        r.Grass = gr;
 
         if (WheelCompaction)
         {
@@ -829,7 +846,67 @@ public partial class DeformableTerrain : Node3D
         return t < 0.5f ? new Color(1, t * 2f, 0.1f) : new Color(1 - (t - 0.5f) * 2f, 1, 0.1f);
     }
 
-    private Material CurrentMaterial() => View == TerrainView.Normal ? _texturedMat : _debugMat;
+    private Material CurrentMaterial() => View != TerrainView.Normal ? _debugMat : ShaderEnabled && _shaderMat != null ? _shaderMat : _texturedMat;
+
+    /// <summary>The material the ground is drawn with right now (for tests and debug).</summary>
+    public Material SurfaceMaterial => CurrentMaterial();
+
+    /// <summary>
+    /// How much standing water shows at a point (0..1): wet ground (moisture 0..1) sitting in a rut
+    /// (<paramref name="offset"/> m below the base surface). Fed to the shader in UV2.y.
+    /// </summary>
+    public float PuddleAt(float moisture, float offset)
+    {
+        float wet = Mathf.SmoothStep(PuddleMoisture, Mathf.Min(1f, PuddleMoisture + 0.25f), moisture);
+        float deep = Mathf.SmoothStep(PuddleDepth * 0.6f, PuddleDepth, -offset);
+        return wet * deep;
+    }
+
+    /// <summary>Most standing water anywhere on the plot's rut layer (debug / tests).</summary>
+    public float MaxPuddle()
+    {
+        float best = 0f;
+        int n = TerrainData.DetailTileN;
+        for (int t = 0; t < Data.DetailTiles.Length; t++)
+        {
+            var tile = Data.DetailTiles[t];
+            if (tile == null) continue;
+            int tx = t % Data.TilesX, tz = t / Data.TilesX;
+            for (int j = 0; j < n; j++)
+            for (int k = 0; k < n; k++)
+            {
+                float o = tile[j * n + k];
+                if (o > -PuddleDepth * 0.6f) continue;
+                int dx = tx * n + k, dz = tz * n + j;
+                float m = Data.SampleLayer(Data.Moisture, Data.DetailVertexXZ(dx, dz));
+                best = Mathf.Max(best, PuddleAt(m, o));
+            }
+        }
+        return best;
+    }
+
+    private void ApplyShaderParams()
+    {
+        if (_shaderMat == null) return;
+        _shaderMat.SetShaderParameter("wet_roughness", WetRoughness);
+        _shaderMat.SetShaderParameter("wet_darken", WetDarken);
+        _shaderMat.SetShaderParameter("mud_bumps", MudBumps);
+        _shaderMat.SetShaderParameter("gloss_patches", GlossPatches);
+        _shaderMat.SetShaderParameter("puddle_roughness", PuddleRoughness);
+        _shaderMat.SetShaderParameter("ripple_strength", RippleStrength);
+    }
+
+    private ShaderMaterial MakeShaderMaterial(Texture2D noise)
+    {
+        var shader = GD.Load<Shader>("res://shaders/terrain.gdshader");
+        if (shader == null) { GD.PushWarning("terrain.gdshader missing: using the plain material"); return null; }
+        var m = new ShaderMaterial { Shader = shader };
+        m.SetShaderParameter("detail_noise", noise);
+        m.SetShaderParameter("noise_scale", 0.35f);
+        _shaderMat = m;
+        ApplyShaderParams();
+        return m;
+    }
 
     public void SetView(TerrainView v)
     {
@@ -971,6 +1048,21 @@ public partial class DeformableTerrain : Node3D
             Array.Fill(Data.Moisture, (byte)Mathf.Clamp(Dbg.ParseFloat(a[0]) * 255f, 0, 255)); MarkAllDirty();
         }, this);
         Dbg.Action("terrain.dry_all", "Dry the whole plot", () => { Array.Fill(Data.Moisture, (byte)0); MarkAllDirty(); }, null, this);
+        Dbg.Bool("terrain.shader", "Mud & puddle shader", () => ShaderEnabled, v => { ShaderEnabled = v; if (_chunks != null) SetView(View); },
+            "Wet sheen, lumpy mud and standing water in ruts. Off = the old plain material.", this, persist: true);
+        void Look(string n, string label, Func<float> g, Action<float> st, float min, float max, float step, string help = null)
+            => Dbg.Float("terrain." + n, label, g, v => { st(v); ApplyShaderParams(); }, min, max, step, help, this, persist: true, format: "0.###", category: "Terrain look");
+        Look("wet_roughness", "Wet roughness", () => WetRoughness, v => WetRoughness = v, 0, 1, 0.02f, "Lower = shinier mud.");
+        Look("wet_darken", "Wet darkening", () => WetDarken, v => WetDarken = v, 0, 1, 0.02f);
+        Look("mud_bumps", "Mud lumpiness", () => MudBumps, v => MudBumps = v, 0, 3, 0.05f);
+        Look("gloss_patches", "Shiny mud patches", () => GlossPatches, v => GlossPatches = v, 0, 1, 0.02f, "Wet mud glistens in patches.");
+        Look("puddle_roughness", "Puddle roughness", () => PuddleRoughness, v => PuddleRoughness = v, 0, 1, 0.01f);
+        Look("ripple", "Puddle ripples", () => RippleStrength, v => RippleStrength = v, 0, 1, 0.01f);
+        Dbg.Float("terrain.puddle_moisture", "Puddles from moisture", () => PuddleMoisture, v => { PuddleMoisture = v; MarkAllDirty(); }, 0, 1, 0.05f,
+            "Ruts hold water once the ground is at least this wet.", this, persist: true, format: "0.##", category: "Terrain look");
+        Dbg.Float("terrain.puddle_depth", "Full puddle at rut depth (m)", () => PuddleDepth, v => { PuddleDepth = v; MarkAllDirty(); }, 0.005f, 0.3f, 0.005f,
+            null, this, persist: true, format: "0.###", category: "Terrain look");
+        Dbg.Watch("terrain.puddles", () => $"max {MaxPuddle():0.00}", this);
         Dbg.Watch("terrain.ruts", () => $"deepest {DeepestRut() * 100f:0.0} cm  hi-res chunks {HiResChunkCount}", this);
         Dbg.Action("terrain.pack_all", "Pack entire plot", () => { Array.Fill(Data.Compaction, (byte)255); MarkAllDirty(); }, null, this);
         Dbg.Action("terrain.loosen_all", "Loosen entire plot", () => { Array.Fill(Data.Compaction, FreshCompaction); MarkAllDirty(); }, null, this);

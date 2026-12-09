@@ -24,7 +24,7 @@ public partial class TerrainChunk : Node3D
     // reused buffers
     private Vector3[] _verts, _normals, _faces;
     private Color[] _colors;
-    private Vector2[] _uvs;
+    private Vector2[] _uvs, _uv2s; // UV2 = (moisture 0..1, puddle 0..1) for the terrain shader
     private int[] _indices;
 
     public void Init(DeformableTerrain owner, TerrainData d, int x0, int z0, int cells, Material material)
@@ -47,6 +47,7 @@ public partial class TerrainChunk : Node3D
         _normals = new Vector3[vx * vx];
         _colors = new Color[vx * vx];
         _uvs = new Vector2[vx * vx];
+        _uv2s = new Vector2[vx * vx];
         _indices = new int[cells * cells * 6];
         _faces = new Vector3[cells * cells * 6];
 
@@ -94,6 +95,7 @@ public partial class TerrainChunk : Node3D
             _normals[li] = _d.VertexNormal(gx, gz);
             _colors[li] = _owner.VertexColor(gi, gx, gz);
             _uvs[li] = new Vector2(gx, gz) * _d.CellSize;
+            _uv2s[li] = new Vector2(_d.Moisture[gi] / 255f, 0f);
         }
 
         var arrays = new Godot.Collections.Array();
@@ -102,6 +104,7 @@ public partial class TerrainChunk : Node3D
         arrays[(int)Mesh.ArrayType.Normal] = _normals;
         arrays[(int)Mesh.ArrayType.Color] = _colors;
         arrays[(int)Mesh.ArrayType.TexUV] = _uvs;
+        arrays[(int)Mesh.ArrayType.TexUV2] = _uv2s;
         arrays[(int)Mesh.ArrayType.Index] = _indices;
         _mesh.ClearSurfaces();
         _mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
@@ -115,8 +118,8 @@ public partial class TerrainChunk : Node3D
     private ArrayMesh[] _quadMesh;
     private Vector3[] _hv, _hn;
     private Color[] _hc, _qc;
-    private Vector2[] _huv;
-    private float[] _hh;
+    private Vector2[] _huv, _huv2;
+    private float[] _hh, _qm;
 
     private void RebuildDetailQuad(int q)
     {
@@ -152,15 +155,21 @@ public partial class TerrainChunk : Node3D
         _hn ??= new Vector3[vx * vx];
         _hc ??= new Color[vx * vx];
         _huv ??= new Vector2[vx * vx];
+        _huv2 ??= new Vector2[vx * vx];
         int hw = vx + 2;
         _hh ??= new float[hw * hw];
         int bvx = qCells + 1;
         _qc ??= new Color[bvx * bvx];
+        _qm ??= new float[bvx * bvx];
 
         int bx0 = X0 + (q % Quads) * qCells, bz0 = Z0 + (q / Quads) * qCells;
         for (int z = 0; z <= qCells; z++)
         for (int x = 0; x <= qCells; x++)
-            _qc[z * bvx + x] = _owner.VertexColor(_d.Index(bx0 + x, bz0 + z), bx0 + x, bz0 + z);
+        {
+            int gi = _d.Index(bx0 + x, bz0 + z);
+            _qc[z * bvx + x] = _owner.VertexColor(gi, bx0 + x, bz0 + z);
+            _qm[z * bvx + x] = _d.Moisture[gi] / 255f;
+        }
 
         float dcs = _d.DetailCellSize;
         int dx0 = bx0 * S, dz0 = bz0 * S;
@@ -184,6 +193,10 @@ public partial class TerrainChunk : Node3D
             float off = _hh[hi] - _d.SampleHeight(wx, wz);
             _hc[li] = _owner.DetailColor(a.Lerp(b, fz), off);
             _huv[li] = new Vector2(wx, wz);
+            float ma = Mathf.Lerp(_qm[cz * bvx + cx], _qm[cz * bvx + cx + 1], fx);
+            float mb = Mathf.Lerp(_qm[(cz + 1) * bvx + cx], _qm[(cz + 1) * bvx + cx + 1], fx);
+            float m = Mathf.Lerp(ma, mb, fz);
+            _huv2[li] = new Vector2(m, _owner.PuddleAt(m, off));
         }
 
         var arrays = new Godot.Collections.Array();
@@ -192,6 +205,7 @@ public partial class TerrainChunk : Node3D
         arrays[(int)Mesh.ArrayType.Normal] = _hn;
         arrays[(int)Mesh.ArrayType.Color] = _hc;
         arrays[(int)Mesh.ArrayType.TexUV] = _huv;
+        arrays[(int)Mesh.ArrayType.TexUV2] = _huv2;
         arrays[(int)Mesh.ArrayType.Index] = _hiIndices;
         _quadMesh[q].ClearSurfaces();
         _quadMesh[q].AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);

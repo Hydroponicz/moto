@@ -14,18 +14,48 @@ public partial class BikeVisual : Node3D
 
     private static StandardMaterial3D Mat(Color c, float rough = 0.6f, float metal = 0f) => new() { AlbedoColor = c, Roughness = rough, Metallic = metal };
 
+    // Mud coat: each material drifts toward the mud colour by its own exposure (tyres get the most).
+    private readonly System.Collections.Generic.List<(StandardMaterial3D mat, Color col, float rough, float exposure)> _coat = new();
+    private static readonly Color CoatCol = new(0.19f, 0.13f, 0.085f);
+
+    private StandardMaterial3D Coated(StandardMaterial3D m, float exposure)
+    {
+        _coat.Add((m, m.AlbedoColor, m.Roughness, exposure));
+        return m;
+    }
+
+    /// <summary>How muddy the bike looks, 0 = clean, 1 = caked.</summary>
+    public float MudCoat { get; private set; }
+    private float _coatShown = -1f;
+
+    public void SetMudCoat(float amount)
+    {
+        MudCoat = Mathf.Clamp(amount, 0f, 1f);
+        // Only touch the materials once the change is visible.
+        if (Mathf.Abs(MudCoat - _coatShown) < 0.004f && MudCoat > 0f && MudCoat < 1f) return;
+        _coatShown = MudCoat;
+        amount = MudCoat;
+        foreach (var (mat, col, rough, exposure) in _coat)
+        {
+            float k = amount * exposure;
+            mat.AlbedoColor = col.Lerp(CoatCol, k);
+            mat.Roughness = Mathf.Lerp(rough, 0.9f, k);
+        }
+    }
+
     public void Bind(DirtBike bike)
     {
         _bike = bike;
-        var plastic = Mat(new Color(0.95f, 0.35f, 0.08f), 0.4f);
+        var plastic = Coated(Mat(new Color(0.95f, 0.35f, 0.08f), 0.4f), 0.55f);
         var dark = Mat(new Color(0.08f, 0.08f, 0.09f), 0.8f);
-        var metal = Mat(new Color(0.7f, 0.7f, 0.72f), 0.3f, 0.8f);
-        var gear = Mat(new Color(0.12f, 0.25f, 0.65f), 0.6f);
-        var skin = Mat(new Color(0.9f, 0.9f, 0.92f), 0.3f);
+        var tyre = Coated(Mat(new Color(0.08f, 0.08f, 0.09f), 0.8f), 0.95f);
+        var metal = Coated(Mat(new Color(0.7f, 0.7f, 0.72f), 0.3f, 0.8f), 0.6f);
+        var gear = Coated(Mat(new Color(0.12f, 0.25f, 0.65f), 0.6f), 0.4f);
+        var skin = Coated(Mat(new Color(0.9f, 0.9f, 0.92f), 0.3f), 0.15f);
 
         float r = bike.T.WheelRadius;
-        _frontWheel = MakeWheel(r, dark, metal, out _frontTire);
-        _rearWheel = MakeWheel(r, dark, metal, out _rearTire);
+        _frontWheel = MakeWheel(r, tyre, metal, out _frontTire);
+        _rearWheel = MakeWheel(r, tyre, metal, out _rearTire);
         AddChild(_rearWheel);
 
         // Frame / tank / seat / rear fender

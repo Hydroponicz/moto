@@ -7,7 +7,7 @@ Think *RollerCoaster Tycoon / Thrillville*, but with motocross tracks and a moto
 
 ## Status: milestone 1 (terrain and bike)
 
-- **Deformable terrain.** A 256 × 256 m plot at 0.5 m resolution, split into 32-cell chunks, each with its own mesh and trimesh collider. Dig, dump, flatten, smooth and pack tools track soil volume exactly through a dirt stockpile. Loose soil slumps until it settles at its angle of repose, and packed dirt can hold steeper faces. Tyres pack the soil and wear the grass away along the racing line. Tyres also press real ruts into a 10 cm detail layer: deep in mud and loose dirt, barely on packed ground. Soil heaps into berms and wheelspin throws roost, the ruts guide your wheels, and mud drags and slides. Tracks can be saved and loaded.
+- **Deformable terrain.** A 256 × 256 m plot at 0.5 m resolution, split into 32-cell chunks, each with its own mesh and trimesh collider. Dig, dump, flatten, smooth and pack tools track soil volume exactly through a dirt stockpile. Loose soil slumps until it settles at its angle of repose, and packed dirt can hold steeper faces. Tyres pack the soil and wear the grass away along the racing line. Tyres also press real ruts into a 10 cm detail layer: deep in mud and loose dirt, barely on packed ground. Soil heaps into berms and wheelspin throws roost, the ruts guide your wheels, and mud drags and slides. A terrain shader gives wet mud a patchy sheen and fills muddy ruts with standing water. The tyres throw roost clods, mud splash and dust, and the bike gets caked in mud. Tracks can be saved and loaded.
 - **Dirt bike physics.** Raycast suspension with separate bump and rebound damping. The tyre model uses slip angle and slip ratio with a friction circle, and grip changes with the surface: loose dirt, packed dirt or grass. The rear wheel has its own spin, driven by a torque curve through a 5-speed gearbox with an automatic clutch. The bike leans the physically correct amount for its speed and steer angle. Weight transfer gives you wheelies and nose dives, and you can pitch and whip the bike in the air. Crashes reset you to the last safe spot.
 - **Debug trainer and console.** Every feature registers its tweakables and actions in one place, and you can drive all of it from the controller.
 - **Self test.** A scripted run checks the bike and terrain automatically. It passes on Godot 4.7.2.
@@ -72,6 +72,9 @@ bike.teleport -38 52       the starter mud pit (centre -38, 42)
 terrain.view Ruts          colour ruts blue and berms red (also Moisture)
 terrain.wet 4              soak the ground ahead of the bike into mud
 terrain.stamp mudpit       drop a mud pit
+spray.test 5               fire every tyre spray emitter for 5 s (check the look while parked)
+spray.wash                 clean the mud off the bike (spray.bike_mud sets it)
+terrain.shader 0           compare against the plain material (terrain.wet_roughness, puddle_* tune it)
 bike.air_flip_rate 450     full-stick flip spin (deg/s); air_flip_response = how fast it builds
 game.timescale 0.25        slow motion
 bike.grip *=1.2            relative edits: +=, -=, *=

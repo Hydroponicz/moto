@@ -36,6 +36,17 @@ Mesh, collision and height queries all split each cell into the same two triangl
 - **Ruts** (`DeformableTerrain.ApplyWheel`, toggle `terrain.deform`). Each tick a loaded tyre presses into the detail layer. Sinkage per pass is `soft × load`, where `soft` blends `SinkLoose`, `SinkPacked` and `SinkMud` by compaction and moisture, and grass roots resist it. A pass takes contact length ÷ speed, so the depth rate is `soft × load × (|v| + SpinDig × wheelspin + SettleSpeed) / contact length`, capped at a maximum rut depth per soil type. The removed soil goes into berms beside the rut; a spinning rear tyre throws `RoostPerSlip × slip` of it backwards as roost splats. Rut walls then slump to the soil's repose angle (`MudReposeDeg` in mud). Every step only moves soil, so volume is exact.
 - **Feedback to the bike.** `ApplyWheel` returns the sinkage and moisture. The tyre gets bulldozing drag (`bike.soil_drag × sink / wheel radius × load`) and mud grip (`terrain.grip_mud`). Wheel rays hit the 0.5 m collider, then move onto the detail surface and tilt their normal by its slope. Rut walls push the tyre back toward the rut bottom (`bike.rut_guide`), and that slope is capped because a tyre bridges the 10 cm grid. Riding in an existing rut is easier: it's already at full depth, so there's little left to sink.
 - **Rendering.** Chunks with detail within `terrain.detail_view_distance` (default 50 m) of the camera draw at 10 cm resolution, split into 4 × 4 tiles. Edits mark only the touched tiles, so a tyre redraws one or two small tiles, batched at about 8 Hz. Collision always stays at 0.5 m.
+- **Surface shader** (`shaders/terrain.gdshader`, toggle `terrain.shader`). Vertex colour carries the soil colour; UV2 carries moisture (x) and puddle depth (y). Moisture lowers roughness (`terrain.wet_roughness`), with extra gloss in noise patches (`terrain.gloss_patches`) and lumpy normals (`terrain.mud_bumps`). `DeformableTerrain.PuddleAt` fills rut bottoms with water once moisture passes `terrain.puddle_moisture` and the rut is deeper than about `terrain.puddle_depth`. Puddles get a flat, slowly rippling normal and a muddy tint. Puddles only show on the 10 cm meshes, because base-resolution chunks have no ruts. Debug views use a plain unshaded-colour material.
+
+### Tyre spray
+
+`WheelSpray` (a child of the bike, created in `DirtBike._Ready`) has a clod emitter and a dust emitter per wheel. Both are world-space `GPUParticles3D`, placed at the contact patch of the interpolated bike every frame. Their strengths, 0 to 1, come from the wheel state that `ApplyWheel` returns (`Loose`, `Mud`, `GrassCover`) plus `Wheel.Spin` and speed:
+
+- **Roost** (rear only) rises with wheelspin. Packed ground and grass throw less.
+- **Splash** rises with speed through wet ground.
+- **Dust** rises with speed on dry, loose dirt.
+
+Clods are coloured by soil, mud and grass, and land on a `GPUParticlesCollisionHeightField3D` that follows the camera. The bike's meshes are on visual layer 2 so the height map ignores them. Splash and muddy roost build a mud coat on the bike (`BikeVisual.SetMudCoat`). The particles are visual only; the soil really moved is the roost splat in `ApplyWheel`. Cvars and commands are under `spray.*`; the `spray.wheels` watch shows the live strengths.
 
 
 ## Bike physics
