@@ -126,10 +126,9 @@ public partial class SelfTest : Node
             bike.InThrottle = 1f;
             float maxAir = 0;
             float lipSpeed = 0;
-            for (int i = 0; i < 80; i++)
+            for (int i = 0; i < 160; i++)
             {
-                await Wait(0.1);
-                if (i % 4 == 0) Dbg.Log($"    k: z={bike.GlobalPosition.Z:0.0} y={bike.GlobalPosition.Y:0.00} ground={terrain.HeightAt(bike.GlobalPosition):0.00} air={bike.AirTime:0.00} crashed={bike.Crashed}");
+                await Wait(0.05);
                 if (bike.AirTime > maxAir) { maxAir = bike.AirTime; if (lipSpeed == 0) lipSpeed = bike.SpeedMs; }
             }
             Dbg.Log($"  kicker: takeoff speed {lipSpeed * 3.6f:0} km/h, ended at z={bike.GlobalPosition.Z:0}");
@@ -137,9 +136,44 @@ public partial class SelfTest : Node
             Dbg.Log($"  max air time on kicker run: {maxAir:0.00}s, crashed={bike.Crashed}");
             Check(maxAir > 0.3f, "gets airborne off a kicker");
 
+            // Starter roller + tabletop at full throttle with hands off: nose must follow the arc,
+            // no tumbling (regression for the "front dives after a jump" report).
+            bike.TeleportTo(new Vector3(0, 0, 4), Basis.Identity);
+            await Wait(1.0);
+            bike.InThrottle = 1f;
+            float worstPitchErr = 0, airSeen = 0;
+            for (int i = 0; i < 140; i++)
+            {
+                await Wait(0.05);
+                if (bike.AirTime > 0.15f) { worstPitchErr = Mathf.Max(worstPitchErr, Mathf.Abs(bike.PitchDeg - bike.VelPitchDeg)); airSeen = Mathf.Max(airSeen, bike.AirTime); }
+                if (bike.GlobalPosition.Z < -58f) break;
+            }
+            bike.InThrottle = 0;
+            Dbg.Log($"  starter jumps: max air {airSeen:0.00}s, worst |pitch - travel| {worstPitchErr:0}°, crashed={bike.Crashed}");
+            Check(airSeen > 0.5f, "jumps the starter roller/tabletop");
+            Check(worstPitchErr < 20f, "hands-off jump keeps the nose on the arc (<20°)");
+            Check(!bike.Crashed, "no crash on starter jumps");
+
+            // Full lock at ~35 km/h: must turn hard without spinning out.
+            bike.TeleportTo(new Vector3(-60, 0, 60), Basis.FromEuler(new Vector3(0, Mathf.Pi * 0.5f, 0)));
+            await Wait(1.0);
+            bike.InThrottle = 0.45f;
+            await Wait(2.5);
+            bike.InSteer = bike.InLeanSide = 1f;
+            float minSpeed = 99, yawSum = 0; int n = 0;
+            for (int i = 0; i < 40; i++)
+            {
+                await Wait(0.05);
+                if (i >= 10) { minSpeed = Mathf.Min(minSpeed, bike.SpeedMs); yawSum += bike.YawRateDeg; n++; }
+            }
+            bike.InSteer = bike.InLeanSide = 0; bike.InThrottle = 0;
+            Dbg.Log($"  full lock: avg yaw {yawSum / n:0}°/s, min speed {minSpeed * 3.6f:0} km/h, lean {bike.LeanDeg:0}°");
+            Check(yawSum / n > 45f, "full-lock turn yaws > 45°/s at ~35 km/h");
+            Check(minSpeed > 4f, "full-lock turn doesn't spin out");
+
             // Console smoke
             Dbg.Execute("bike.grip 1.3; bike.grip; cvars.diff bike.; cvars.reset bike.");
-            Check(Mathf.IsEqualApprox(bike.T.Grip, 1.15f), "cvar set/reset via console");
+            Check(Mathf.IsEqualApprox(bike.T.Grip, 1.35f), "cvar set/reset via console");
         }
         catch (Exception e)
         {

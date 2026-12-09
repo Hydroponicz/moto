@@ -53,6 +53,9 @@ public partial class DirtBike : RigidBody3D
     public float Rpm;
     public float SpeedMs;             // forward speed
     public float LeanDeg, TargetLeanDeg;
+    public float PitchDeg;            // nose up = +
+    public float VelPitchDeg;         // direction of travel, up = +
+    public float YawRateDeg;          // deg/s, right turn = +
     public bool Grounded => Front.Grounded || Rear.Grounded;
     public float AirTime { get; private set; }
     public float LastAirTime { get; private set; }
@@ -115,8 +118,17 @@ public partial class DirtBike : RigidBody3D
 
     // ================================================================== input
 
+    private float _traceLeft;
+    private int _traceTick;
+
     public override void _PhysicsProcess(double delta)
     {
+        if (_traceLeft > 0)
+        {
+            _traceLeft -= (float)delta;
+            if (_traceTick++ % 6 == 0)
+                Dbg.Log($"[trace] z={GlobalPosition.Z,6:0.0} v={SpeedMs * 3.6f,4:0} air={AirTime:0.00} pitch={PitchDeg,4:0} travel={VelPitchDeg,4:0} pRate={Mathf.RadToDeg(AngularVelocity.Dot(GlobalTransform.Basis.X)),5:0} lean={LeanDeg,4:0} yawRate={YawRateDeg,4:0} F={(Front.Grounded ? Front.Compression.ToString("0.00") : "air ")} R={(Rear.Grounded ? Rear.Compression.ToString("0.00") : "air ")} thr={InThrottle:0.0} brk={InBrake:0.0} st={InSteer:0.0} lf={InLeanFwd:0.0}");
+        }
         if (!PlayerControlled) return;
         bool alive = !Crashed;
         InThrottle = alive ? GameInput.Strength(GameInput.Throttle) : 0f;
@@ -173,6 +185,13 @@ public partial class DirtBike : RigidBody3D
         Vector3 com = state.CenterOfMass;                  // offset from origin, global orientation
 
         SpeedMs = state.LinearVelocity.Dot(fwd);
+        PitchDeg = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(fwd.Y, -1f, 1f)));
+        {
+            Vector3 lv = state.LinearVelocity;
+            float horiz = new Vector2(lv.X, lv.Z).Length();
+            VelPitchDeg = lv.LengthSquared() > 1f ? Mathf.RadToDeg(Mathf.Atan2(lv.Y, horiz)) : PitchDeg;
+        }
+        YawRateDeg = -Mathf.RadToDeg(state.AngularVelocity.Y);
         _lastSurfaceGrip = Rear.Grounded ? Rear.Grip / Mathf.Max(T.Grip, 0.01f) : _lastSurfaceGrip;
         float speed = Mathf.Abs(SpeedMs);
         TopSpeed = Mathf.Max(TopSpeed, speed);
@@ -192,7 +211,9 @@ public partial class DirtBike : RigidBody3D
         TargetLeanDeg = Mathf.RadToDeg(targetLean);
 
         float maxSteer = Mathf.DegToRad(Mathf.Lerp(T.MaxSteerDeg, T.HighSpeedSteerDeg, Mathf.Clamp(speed / T.SteerSpeedFalloff, 0, 1)));
-        float leanSteer = Mathf.Atan(Mathf.Tan(roll) * g * T.Wheelbase / Mathf.Max(speed * speed, 0.01f));
+        // Steer for a lean slightly ahead of the actual one so the bike turns in sharply.
+        float steerLean = Mathf.Lerp(roll, targetLean, T.TurnInLead);
+        float leanSteer = Mathf.Atan(Mathf.Tan(steerLean) * g * T.Wheelbase / Mathf.Max(speed * speed, 0.01f));
         float directSteer = InSteer * maxSteer;
         float blend = Mathf.Clamp((speed - 2f) / 3f, 0f, 1f);
         float wantSteer = Mathf.Clamp(Mathf.Lerp(directSteer, leanSteer, blend), -maxSteer, maxSteer);
@@ -221,19 +242,62 @@ public partial class DirtBike : RigidBody3D
         float rollAcc = (T.LeanKp * (targetLean - roll) - T.LeanKd * rollRate) * assist;
         state.ApplyTorque(fwd * rollAcc * Inertia.Z);
 
+        // ---- yaw stability: damp rotation beyond what the steering geometry asks for
+        // (stops throttle-on spin-outs; lower it for bigger slides).
+        if (Front.Grounded && Rear.Grounded && !Crashed && speed > 3f)
+        {
+            float yawRate = state.AngularVelocity.Dot(upNR);           // + = left
+            float geoRate = -SpeedMs * Mathf.Tan(SteerAngle) / T.Wheelbase; // steer right (+) = yaw right (-)
+            float excess = yawRate - geoRate;
+            if (Mathf.Sign(excess) == Mathf.Sign(yawRate) && Mathf.Abs(yawRate) > Mathf.Abs(geoRate))
+                // Rear brake (○) deliberately lets the back step out for brake-slide turns.
+                state.ApplyTorque(-upNR * excess * T.YawStability * (1f - Mathf.Clamp(InRearBrake, 0f, 1f)) * Inertia.Y);
+        }
+
         // ---- rider weight shift / air control
+        // Pitch is measured about the flat right axis: + = nose up.
+        float pitchRate = state.AngularVelocity.Dot(rightFlat);
+        float pitch = Mathf.Asin(Mathf.Clamp(fwd.Y, -1f, 1f));
+        Vector3 vel3 = state.LinearVelocity;
+        float speed3 = vel3.Length();
+        float velPitch = speed3 > 1f ? Mathf.Atan2(vel3.Y, new Vector2(vel3.X, vel3.Z).Length()) : pitch;
+        // A projectile's direction of travel rotates nose-down at g·cos(θ)/v.
+        float trajRate = speed3 > 2f ? -g * Mathf.Cos(velPitch) / speed3 : 0f;
+        int wheelsDown = (Front.Grounded ? 1 : 0) + (Rear.Grounded ? 1 : 0);
+
         if (!Crashed)
         {
-            if (Grounded)
+            if (wheelsDown == 2)
             {
                 state.ApplyTorque(-rightFlat * InLeanFwd * T.GroundPitchTorque);
             }
+            else if (wheelsDown == 1)
+            {
+                // Rider absorbs bucking on crests and lips; also makes wheelies controllable.
+                state.ApplyTorque(-rightFlat * InLeanFwd * T.GroundPitchTorque);
+                state.ApplyTorque(-rightFlat * pitchRate * T.OneWheelPitchDamp * Inertia.X);
+            }
             else
             {
+                if (_wasGroundedLastTick && speed3 > 3f)
+                {
+                    // Takeoff: cancel most of the spin that doesn't match the arc (legs soak the kick).
+                    float excess = pitchRate - trajRate;
+                    state.AngularVelocity -= rightFlat * excess * T.TakeoffAbsorb;
+                    pitchRate -= excess * T.TakeoffAbsorb;
+                }
+                // Assist: hold the nose on the trajectory, offset by the stick (back = nose up).
+                float target = velPitch - InLeanFwd * Mathf.DegToRad(T.AirPitchRangeDeg);
+                float acc = T.AirPitchKp * Mathf.AngleDifference(pitch, target) - T.AirPitchKd * (pitchRate - trajRate);
+                state.ApplyTorque(rightFlat * acc * T.AirPitchAssist * Inertia.X);
+                // Direct rider input on top (works even with the assist off).
                 state.ApplyTorque(-rightFlat * InLeanFwd * T.AirPitchTorque);
                 state.ApplyTorque(upNR * -InSteer * T.AirYawTorque);
+                state.ApplyTorque(rightFlat * _wheelReactionTorque);
             }
         }
+        _wheelReactionTorque = 0f;
+        _wasGroundedLastTick = wheelsDown > 0;
 
         // ---- air time / landings
         if (Grounded)
@@ -281,6 +345,8 @@ public partial class DirtBike : RigidBody3D
     }
 
     private bool _wasAirborne;
+    private bool _wasGroundedLastTick = true;
+    private float _wheelReactionTorque;
     private float _lastSurfaceGrip = 1f;
 
     private void SimWheel(PhysicsDirectBodyState3D state, PhysicsDirectSpaceState3D space, Godot.Collections.Array<Rid> exclude,
@@ -301,8 +367,13 @@ public partial class DirtBike : RigidBody3D
             w.Load = w.Fx = w.Fy = 0;
             w.Compression = Mathf.MoveToward(w.Compression, 0, dt * 2f);
             // free wheel: slowly spin down; the rear still gets engine torque (revving in the air)
+            float before = w.Omega;
             if (isRear) w.Omega = Mathf.Max(0f, w.Omega + (driveTorque - Mathf.Sign(w.Omega) * (InRearBrake * T.RearBrakeTorque + 2f)) / T.WheelInertia * dt);
             else w.Omega *= 1f - Mathf.Min(1f, (0.3f + InBrake * 20f) * dt);
+            // Reaction torque on the chassis: spinning a wheel up pitches the nose up, braking it
+            // pitches the nose down (the classic "rev / tap the rear brake in the air").
+            float inertia = isRear ? T.WheelInertia : T.FrontWheelInertia;
+            _wheelReactionTorque += inertia * (w.Omega - before) / dt * T.WheelReactionScale;
             w.HubWorld = mount + down * (T.SuspRest - w.Compression);
             return;
         }
@@ -370,7 +441,10 @@ public partial class DirtBike : RigidBody3D
             {
                 // Arcade assist: cap drive torque near what the tyre can put down. Any surplus
                 // spins the wheel up, so TC 1 = just under the grip limit, lower = more roost.
-                float limit = maxF * r * (0.95f + 0.6f * (1f - T.TractionControl));
+                // Keep the grip the tyre is already using for cornering (friction circle).
+                float lat = Mathf.Min(Mathf.Abs(w.Fy), maxF * 0.95f);
+                float available = Mathf.Sqrt(Mathf.Max(0f, maxF * maxF - lat * lat * T.TractionControl));
+                float limit = available * r * (0.95f + 0.6f * (1f - T.TractionControl));
                 driveTorque = Mathf.Min(driveTorque, limit);
             }
             for (int i = 0; i < sub; i++)
@@ -541,6 +615,17 @@ public partial class DirtBike : RigidBody3D
             float yaw = a.Length > 2 ? Mathf.DegToRad(Dbg.ParseFloat(a[2])) : 0f;
             TeleportTo(new Vector3(Dbg.ParseFloat(a[0]), 0, Dbg.ParseFloat(a[1])), Basis.FromEuler(new Vector3(0, yaw, 0)));
         }, this);
+        Dbg.Command("bike.trace", "[seconds]", "Log speed/pitch/lean/suspension every 50 ms (default 5 s) for analysing jumps and turns.", a =>
+        {
+            _traceLeft = a.Length > 0 ? Dbg.ParseFloat(a[0]) : 5f; _traceTick = 0;
+        }, this, trainer: true, label: "Trace telemetry 5 s");
+        Dbg.Command("bike.input", "<throttle> <brake> <steer> [leanFwd] [rearBrake]", "Hold fixed inputs (disables player control) for repeatable tests.", a =>
+        {
+            PlayerControlled = false;
+            InThrottle = Dbg.ParseFloat(a[0]); InBrake = a.Length > 1 ? Dbg.ParseFloat(a[1]) : 0; InSteer = InLeanSide = a.Length > 2 ? Dbg.ParseFloat(a[2]) : 0;
+            InLeanFwd = a.Length > 3 ? Dbg.ParseFloat(a[3]) : 0;
+            InRearBrake = a.Length > 4 ? Dbg.ParseFloat(a[4]) : InBrake * (1f - T.BrakeFrontBias);
+        }, this);
         Dbg.Action("bike.clear_records", "Clear top speed / best air", () => { TopSpeed = 0; BestAirTime = 0; }, null, this);
         Dbg.Command("bike.state", "", "Dump full wheel/engine state to the log.", _ =>
         {
@@ -556,6 +641,7 @@ public partial class DirtBike : RigidBody3D
         Dbg.Watch("bike.load", () => $"F {Front.Load,5:0} N  R {Rear.Load,5:0} N", this);
         Dbg.Watch("bike.rear_slip", () => $"ratio {Rear.SlipRatio,5:0.00}  angle {Rear.SlipAngleDeg,5:0.0}°", this);
         Dbg.Watch("bike.grip", () => $"F {Front.Grip:0.00}  R {Rear.Grip:0.00}", this);
+        Dbg.Watch("bike.pitch", () => $"{PitchDeg,5:0.0}°  travel {VelPitchDeg,5:0.0}°  yaw rate {YawRateDeg,5:0}°/s", this);
         Dbg.Watch("bike.air", () => Grounded ? $"last {LastAirTime:0.00}s  best {BestAirTime:0.00}s" : $"AIR {AirTime:0.00}s", this);
         Dbg.Watch("bike.state", () => Crashed ? "CRASHED" : Frozen ? "frozen" : PlayerControlled ? "ok" : "AI/fixed input", this);
     }

@@ -34,7 +34,7 @@ public sealed class BikeTuning
     public float FrontSpringScale = 0.9f;
 
     // Tyres
-    public float Grip = 1.15f;             // base friction coefficient
+    public float Grip = 1.35f;             // base friction coefficient
     public float LatPeakSlipDeg = 7f;      // slip angle at peak lateral force
     public float LatLowSpeed = 1.2f;       // m/s floor for slip-angle calc (stability at standstill)
     public float LongPeakSlip = 0.14f;     // slip ratio at peak drive/brake force
@@ -75,16 +75,26 @@ public sealed class BikeTuning
     public float SteerSpeedFalloff = 22f;  // m/s where steering reaches HighSpeedSteerDeg
     public float SteerRate = 5f;           // rad/s
     public float MaxLeanDeg = 52f;
-    public float LeanKp = 55f;
-    public float LeanKd = 10f;
+    public float LeanKp = 110f;
+    public float LeanKd = 17f;
     public float LowSpeedBalance = 1f;     // assist that keeps the bike up when stopped
-    public float LeanGripMargin = 0.9f;    // max lean = atan(grip × margin): <1 keeps turns inside the grip limit
+    public float TurnInLead = 0.35f;       // 0..1 front steers toward the target lean before the bike gets there
+    public float YawStability = 5f;        // 1/s damping of yaw beyond the steering geometry (anti spin-out)
+    public float LeanGripMargin = 0.95f;    // max lean = atan(grip × margin): <1 keeps turns inside the grip limit
 
     // Rider weight shift / air control
     public float GroundPitchTorque = 220f;
-    public float AirPitchTorque = 340f;
+    public float OneWheelPitchDamp = 4f;   // 1/s, pitch-rate damping with only one wheel down (crests, lips, wheelies)
+    public float TakeoffAbsorb = 0.75f;    // 0..1 share of the lip "kick" cancelled at takeoff
+    public float AirPitchAssist = 0.8f;    // 0 = raw physics, 1 = nose firmly follows the arc (+ stick offset)
+    public float AirPitchRangeDeg = 40f;   // full stick back/forward = this much nose up/down vs the arc
+    public float AirPitchKp = 18f;
+    public float AirPitchKd = 7f;
+    public float AirPitchTorque = 120f;    // direct stick torque on top of the assist
     public float AirYawTorque = 120f;
     public float AirRollAssist = 0.35f;    // 0..1 how much the auto-balance works in the air
+    public float WheelReactionScale = 1f;  // rev = nose up, brake = nose down while airborne
+    public float FrontWheelInertia = 0.6f;
 
     // Crash
     public bool CrashEnabled = true;
@@ -155,9 +165,18 @@ public sealed class BikeTuning
         F("lean_kp", "Lean stiffness", () => LeanKp, v => LeanKp = v, 0, 300, 1);
         F("lean_kd", "Lean damping", () => LeanKd, v => LeanKd = v, 0, 60, 0.5f);
         F("low_speed_balance", "Low speed balance", () => LowSpeedBalance, v => LowSpeedBalance = v, 0, 1, 0.05f);
+        F("turn_in_lead", "Turn-in lead", () => TurnInLead, v => TurnInLead = v, 0, 1, 0.05f, "Higher = sharper turn-in.");
+        F("yaw_stability", "Yaw stability", () => YawStability, v => YawStability = v, 0, 30, 0.5f, "Anti spin-out. Lower for bigger powerslides.");
         F("lean_grip_margin", "Lean grip margin", () => LeanGripMargin, v => LeanGripMargin = v, 0.3f, 1.5f, 0.05f, ">1 lets you lean past the grip limit (front washes out).");
 
         F("ground_pitch_torque", "Weight shift torque", () => GroundPitchTorque, v => GroundPitchTorque = v, 0, 1500, 10);
+        F("one_wheel_pitch_damp", "One-wheel pitch damping", () => OneWheelPitchDamp, v => OneWheelPitchDamp = v, 0, 20, 0.5f, "Soaks up bucking on crests/lips and steadies wheelies.");
+        F("takeoff_absorb", "Takeoff absorb", () => TakeoffAbsorb, v => TakeoffAbsorb = v, 0, 1, 0.05f, "Share of the lip kick cancelled when leaving the ground.");
+        F("air_pitch_assist", "Air pitch assist", () => AirPitchAssist, v => AirPitchAssist = v, 0, 1, 0.05f, "0 = raw physics, 1 = nose follows the jump arc (stick offsets it).");
+        F("air_pitch_range_deg", "Air pitch range (deg)", () => AirPitchRangeDeg, v => AirPitchRangeDeg = v, 0, 90, 1, "Full stick = this much nose up/down relative to the arc.");
+        F("air_pitch_kp", "Air pitch stiffness", () => AirPitchKp, v => AirPitchKp = v, 0, 100, 0.5f);
+        F("air_pitch_kd", "Air pitch damping", () => AirPitchKd, v => AirPitchKd = v, 0, 40, 0.5f);
+        F("wheel_reaction_scale", "Rev/brake pitch effect", () => WheelReactionScale, v => WheelReactionScale = v, 0, 5, 0.1f, "Revving lifts the nose, braking drops it (airborne).");
         F("air_pitch_torque", "Air pitch torque", () => AirPitchTorque, v => AirPitchTorque = v, 0, 2000, 10);
         F("air_yaw_torque", "Air yaw (whip) torque", () => AirYawTorque, v => AirYawTorque = v, 0, 1500, 10);
         F("air_roll_assist", "Air roll assist", () => AirRollAssist, v => AirRollAssist = v, 0, 1, 0.05f);

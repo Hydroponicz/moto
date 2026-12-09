@@ -35,7 +35,7 @@ godot --path . -- --exec "terrain.view Grip; bike.debug_draw 1; game.timescale 0
 
 | | PS5 controller | Keyboard / mouse |
 |---|---|---|
-| **Ride** | R2 throttle · L2 brake · ○ rear brake · L-stick steer (X) and rider lean (Y) · R-stick look · R3 camera · Create reset · L1/R1 shift (manual box) | W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Q/E shift |
+| **Ride** | R2 throttle · L2 brake · ○ rear brake (hold in a turn to slide the back out) · L-stick steer (X) and rider lean (Y) · R-stick look · R3 camera · Create reset · L1/R1 shift (manual box) | W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Q/E shift |
 | **Build** | L-stick move cursor · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · D-pad ←→ brush size, ↑↓ strength | Mouse aim · WASD move · MMB drag or Q/E orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · `[` `]` size · `-` `=` strength |
 | **Global** | △ switch ride/build · Options pause · **touchpad click** (or L3+R3) debug trainer | Tab ride/build · Esc pause · **`** or F1 debug console |
 
@@ -55,6 +55,8 @@ bike.debug_draw 1          suspension rays, tyre force arrows, CoM, velocity
 terrain.view Grip          colour the ground by grip (also Compaction, Contours, Slope, Grass)
 terrain.stamp tabletop 1.5 drop a feature ahead of the bike / at the build cursor
 bike.launch                fling the bike to test landings
+bike.trace 5               log speed / pitch vs travel / lean / yaw rate / suspension every 50 ms
+bike.input 1 0 1           hold fixed throttle/brake/steer (repeatable tests); bike.player_control 1 to undo
 game.timescale 0.25        slow motion
 bike.grip *=1.2            relative edits: +=, -=, *=
 cvars.save                 persist tuning to user://debug_cvars.cfg (auto-loaded next run)
