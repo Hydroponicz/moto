@@ -9,6 +9,7 @@ Each step ships with its own debug commands, trainer entries, watches and, where
 - [x] Raycast bike: suspension, tyre model, engine and gearbox, lean balance, air control, crashes
 - [x] Chase camera, build-mode camera, HUD
 - [x] Debug trainer and console, watch HUD, debug draw, self test
+- [x] Handling presets: Arcade (default: wheelies, stoppies, donuts, manual flips, forgiving landings) and Sim
 - [ ] Your feel-tuning pass on a real PS5 pad (use `cvars.diff bike.` to bake the results in)
 
 ## 2. The excavator

@@ -45,6 +45,18 @@ The bike is a single `RigidBody3D` plus two raycast wheels. Everything happens i
 
 Every tunable lives in `BikeTuning` and is registered as a persistent `bike.*` cvar.
 
+`BikeTuning.ApplyPreset` resets every field to its code default (Sim), then the Arcade preset overrides a subset. `DirtBike._Ready` applies Arcade before registering, so cvar defaults (`cvars.reset`, `cvars.diff`) are the Arcade values. `Dbg.LoadCvars` loads `*.preset` keys first, so saved individual values still apply on top of a saved preset.
+
+### Arcade assists
+
+All of these are 0 or off in Sim, and each has its own `bike.*` cvar.
+
+- **Wheelie / stoppie.** A PD controller sets the one-wheel angle against the ground under the wheel that's down. Stick pull (with throttle) sets the wheelie target; push with the front brake sets the stoppie target. Past `WheelieLoopDeg` or `StoppieLoopDeg` you bail. While on one wheel, yaw is damped. During a stoppie, the nose is also sprung toward the direction of travel, and the front brake eases off as the rear climbs past the target, because a front-brake stoppie is yaw-unstable.
+- **Air.** `AirStickOverride` fades the trajectory assist while the stick is held, so you can flip. Once the stick has been used in a jump, `AirHoldDamp` stops rotation when it's released.
+- **Landing.** `LandingAbsorb` cancels a share of pitch and roll spin on touchdown after more than 0.25 s of air.
+- **Burnout.** Throttle plus brake below 3 m/s. The rear brake and traction assist let go, only `BurnoutPush` of the rear force moves the bike, the spinning tyre loses side grip (combined slip), and steer adds `BurnoutYawTorque` for donuts.
+- **Roll axis.** With one wheel down or in the air, the lean controller rolls about the level heading instead of the bike's pitched forward axis, so roll torque doesn't leak into yaw during wheelies, stoppies and flips.
+
 ## Debug system contract
 
 **Every feature registers its debug surface through `Dbg`. Nothing talks to the console UI directly.**

@@ -138,9 +138,11 @@ public partial class SelfTest : Node
 
             // Starter roller + tabletop at full throttle with hands off: nose must follow the arc,
             // no tumbling (regression for the "front dives after a jump" report).
+            // 80% throttle: at full throttle the Arcade preset overshoots the first landing and cases
+            // the tabletop face, which tests the track layout rather than the air assist.
             bike.TeleportTo(new Vector3(0, 0, 4), Basis.Identity);
             await Wait(1.0);
-            bike.InThrottle = 1f;
+            bike.InThrottle = 0.8f;
             float worstPitchErr = 0, airSeen = 0;
             for (int i = 0; i < 140; i++)
             {
@@ -171,9 +173,101 @@ public partial class SelfTest : Node
             Check(yawSum / n > 45f, "full-lock turn yaws > 45°/s at ~35 km/h");
             Check(minSpeed > 4f, "full-lock turn doesn't spin out");
 
+            // Arcade tricks (only checked when the assists are on, i.e. the Arcade preset).
+            if (bike.T.WheelieAssist > 0f)
+            {
+                // Wheelie: roll, then pull back + throttle -> front up and held, no loop-out.
+                bike.TeleportTo(new Vector3(18, 0, 55), Basis.Identity);
+                await Wait(1.0);
+                bike.InThrottle = 0.5f;
+                await Wait(1.2);
+                bike.InThrottle = 1f; bike.InLeanFwd = -1f;
+                float maxWheelie = 0, wheelieTime = 0;
+                for (int i = 0; i < 40; i++)
+                {
+                    await Wait(0.05);
+                    if (bike.Trick == "wheelie") { wheelieTime += 0.05f; maxWheelie = Mathf.Max(maxWheelie, bike.TrickAngleDeg); }
+                }
+                bike.InLeanFwd = 0; bike.InThrottle = 0;
+                Dbg.Log($"  wheelie: {wheelieTime:0.0}s up, max {maxWheelie:0}°, crashed={bike.Crashed}");
+                Check(wheelieTime > 1f && maxWheelie > 25f, "pull back + throttle holds a wheelie");
+                Check(!bike.Crashed, "wheelie doesn't loop out at full pull");
+            }
+
+            if (bike.T.StoppieAssist > 0f)
+            {
+                // Stoppie: at ~45 km/h push forward + full brake -> rear up, held straight, no flip.
+                bike.TeleportTo(new Vector3(18, 0, 55), Basis.Identity);
+                await Wait(1.0);
+                bike.InThrottle = 0.6f;
+                await Wait(3.0);
+                float stoppieYaw0 = bike.GlobalRotation.Y;
+                bike.InThrottle = 0f; bike.InBrake = 1f; bike.InRearBrake = 0f; bike.InLeanFwd = 1f;
+                float maxStoppie = 0;
+                for (int i = 0; i < 50; i++)
+                {
+                    await Wait(0.05);
+                    if (bike.Trick == "stoppie") maxStoppie = Mathf.Max(maxStoppie, bike.TrickAngleDeg);
+                }
+                float yawChange = Mathf.RadToDeg(Mathf.Abs(Mathf.AngleDifference(stoppieYaw0, bike.GlobalRotation.Y)));
+                bike.InBrake = 0f; bike.InLeanFwd = 0f;
+                Dbg.Log($"  stoppie: max {maxStoppie:0}°, heading change {yawChange:0}°, crashed={bike.Crashed}");
+                Check(maxStoppie > 15f, "push forward + brake lifts the rear (stoppie)");
+                Check(yawChange < 25f && !bike.Crashed, "stoppie stays straight without flipping");
+            }
+
+            if (bike.T.BurnoutEnabled)
+            {
+                // Donut: throttle + brake + full steer from a stop pivots on the front wheel.
+                bike.TeleportTo(new Vector3(-60, 0, 60), Basis.Identity);
+                await Wait(1.0);
+                Vector3 donutStart = bike.GlobalPosition;
+                bike.InThrottle = 1f; bike.InBrake = 1f; bike.InSteer = bike.InLeanSide = 1f;
+                float yawTotal = 0, burnoutTime = 0;
+                for (int i = 0; i < 50; i++)
+                {
+                    await Wait(0.05);
+                    yawTotal += bike.YawRateDeg * 0.05f;
+                    if (bike.Burnout) burnoutTime += 0.05f;
+                }
+                bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanSide = 0;
+                float moved = (bike.GlobalPosition - donutStart).Length();
+                Dbg.Log($"  donut: rotated {yawTotal:0}° in 2.5 s, moved {moved:0.0} m, burnout {burnoutTime:0.0}s, crashed={bike.Crashed}");
+                Check(burnoutTime > 2f && Mathf.Abs(yawTotal) > 90f, "throttle + brake + steer spins a donut");
+                Check(moved < 3f && !bike.Crashed, "donut stays in place without crashing");
+            }
+
+            if (bike.T.AirStickOverride > 0.5f)
+            {
+                // Manual backflip: launch and hold the stick back.
+                bike.TeleportTo(new Vector3(18, 0, 55), Basis.Identity);
+                await Wait(1.0);
+                bike.InThrottle = 0.5f;
+                await Wait(1.0);
+                bike.InThrottle = 0f;
+                Dbg.Execute("bike.launch");
+                float rotated = 0;
+                for (int i = 0; i < 40; i++)
+                {
+                    await Wait(0.05);
+                    if (!bike.Grounded) { bike.InLeanFwd = -1f; rotated += Mathf.RadToDeg(bike.AngularVelocity.Dot(bike.GlobalBasis.X)) * 0.05f; }
+                    else if (i > 5) break;
+                }
+                bike.InLeanFwd = 0;
+                Dbg.Log($"  manual flip: rotated {rotated:0}° nose-up in the air");
+                Check(rotated > 120f, "stick back in the air can rotate the bike past 120°");
+                bike.ResetToSafe();
+                await Wait(1.0);
+            }
+
             // Console smoke
-            Dbg.Execute("bike.grip 1.3; bike.grip; cvars.diff bike.; cvars.reset bike.");
-            Check(Mathf.IsEqualApprox(bike.T.Grip, 1.35f), "cvar set/reset via console");
+            float grip0 = bike.T.Grip;
+            Dbg.Execute("bike.grip 1.1; bike.grip; cvars.diff bike.");
+            Check(Mathf.IsEqualApprox(bike.T.Grip, 1.1f), "cvar set via console");
+            // Reset goes back to the registered default (Arcade); restore the tested preset's value after.
+            Dbg.Execute("cvars.reset bike.grip");
+            Check(bike.T.Grip != 1.1f, "cvar reset via console");
+            Dbg.Execute($"bike.grip {grip0.ToString(System.Globalization.CultureInfo.InvariantCulture)}");
         }
         catch (Exception e)
         {

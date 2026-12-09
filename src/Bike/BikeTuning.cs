@@ -93,7 +93,23 @@ public sealed class BikeTuning
     public float AirPitchTorque = 120f;    // direct stick torque on top of the assist
     public float AirYawTorque = 120f;
     public float AirRollAssist = 0.35f;    // 0..1 how much the auto-balance works in the air
+    public float AirStickOverride = 0f;    // 0..1 how much stick input switches the air assist off (1 = full manual flips)
+    public float AirHoldDamp = 0f;         // 1/s pitch damping with the stick released (stops rotation)
     public float WheelReactionScale = 1f;  // rev = nose up, brake = nose down while airborne
+
+    // Tricks / arcade ground control
+    public float WheelieAssist = 0f;       // 0 = physics only, 1 = stick pull sets the wheelie angle
+    public float WheelieMaxDeg = 65f;      // full pull back
+    public float WheelieLoopDeg = 82f;     // past this you loop out and bail
+    public float WheelieKp = 40f;
+    public float WheelieKd = 16f;
+    public float StoppieAssist = 0f;
+    public float StoppieMaxDeg = 35f;      // full push forward + front brake
+    public float StoppieLoopDeg = 65f;
+    public float LandingAbsorb = 0f;       // 0..1 share of pitch/roll spin cancelled on touchdown
+    public bool BurnoutEnabled = true;     // throttle + brake while (nearly) stopped = burnout, steer = pivot donut
+    public float BurnoutYawTorque = 400f;
+    public float BurnoutPush = 0.25f;      // share of rear drive force that reaches the bike during a burnout
     public float FrontWheelInertia = 0.6f;
 
     // Crash
@@ -101,6 +117,54 @@ public sealed class BikeTuning
     public float CrashTiltDeg = 70f;
     public float CrashImpulse = 2600f;
     public float CrashResetDelay = 1.6f;
+
+    // ------------------------------------------------------------------ presets
+
+    public static readonly string[] Presets = { "Sim", "Arcade" };
+    public int PresetIndex;
+
+    /// <summary>
+    /// Sim = the field defaults above (closer to a real 450).
+    /// Arcade = open-world-action-game feel: snappy high-grip steering, stick wheelies/stoppies,
+    /// manual flips that self-level when released, forgiving landings.
+    /// </summary>
+    public void ApplyPreset(int index)
+    {
+        var fresh = new BikeTuning();
+        foreach (var f in typeof(BikeTuning).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+            if (!f.IsInitOnly) f.SetValue(this, f.GetValue(fresh));
+        PresetIndex = index;
+        if (Presets[index] != "Arcade") return;
+
+        Inertia = new Vector3(38f, 30f, 14f);
+        AngularDamp = 0.8f;
+        PeakTorque = 52f;
+        Grip = 1.7f;
+        FrontLatGrip = 1.1f;
+        RearLatGrip = 1.0f;
+        LeanKp = 160f;
+        LeanKd = 22f;
+        TurnInLead = 0.6f;
+        MaxLeanDeg = 55f;
+        LeanGripMargin = 1.0f;
+        HighSpeedSteerDeg = 10f;
+        SteerRate = 8f;
+        YawStability = 8f;
+
+        TakeoffAbsorb = 0.85f;
+        AirPitchAssist = 0.8f;
+        AirStickOverride = 1f;
+        AirHoldDamp = 2.5f;
+        AirPitchTorque = 650f;
+        AirYawTorque = 220f;
+        AirRollAssist = 0.6f;
+
+        WheelieAssist = 1f;
+        StoppieAssist = 1f;
+        LandingAbsorb = 0.7f;
+        CrashTiltDeg = 85f;
+        CrashImpulse = 4500f;
+    }
 
     public float TotalRatio(int gear) => GearRatios[Mathf.Clamp(gear - 1, 0, GearRatios.Length - 1)] * PrimaryRatio * FinalDrive;
 
@@ -116,6 +180,8 @@ public sealed class BikeTuning
         void F(string n, string label, System.Func<float> g, System.Action<float> s, float min, float max, float step, string help = null, bool physical = false)
             => Dbg.Float("bike." + n, label, g, v => { s(v); if (physical) onPhysicalChange?.Invoke(); }, min, max, step, help, owner, persist: true, category: "Bike tuning");
 
+        Dbg.Enum("bike.preset", "Handling preset", Presets, () => PresetIndex, v => { ApplyPreset(v); onPhysicalChange?.Invoke(); Dbg.Log($"Handling preset: {Presets[v]}"); },
+            "Sim = realistic 450, Arcade = snappy open-world-action feel. Resets all bike tuning.", owner, persist: true, category: "Bike");
         F("mass", "Mass (kg)", () => Mass, v => Mass = v, 60, 400, 5, "Bike + rider.", true);
         F("com_height", "CoM height", () => ComHeight, v => ComHeight = v, -0.4f, 0.6f, 0.02f, "Lower = more stable, higher = flickable.", true);
         F("inertia_pitch", "Inertia pitch", () => Inertia.X, v => Inertia.X = v, 5, 150, 1, null, true);
@@ -176,6 +242,20 @@ public sealed class BikeTuning
         F("air_pitch_range_deg", "Air pitch range (deg)", () => AirPitchRangeDeg, v => AirPitchRangeDeg = v, 0, 90, 1, "Full stick = this much nose up/down relative to the arc.");
         F("air_pitch_kp", "Air pitch stiffness", () => AirPitchKp, v => AirPitchKp = v, 0, 100, 0.5f);
         F("air_pitch_kd", "Air pitch damping", () => AirPitchKd, v => AirPitchKd = v, 0, 40, 0.5f);
+        F("air_stick_override", "Air stick override", () => AirStickOverride, v => AirStickOverride = v, 0, 1, 0.05f, "1 = stick fully overrides the assist (flips possible).");
+        F("air_hold_damp", "Air hold damping", () => AirHoldDamp, v => AirHoldDamp = v, 0, 20, 0.25f, "Stops rotation when the stick is released.");
+        F("wheelie_assist", "Wheelie assist", () => WheelieAssist, v => WheelieAssist = v, 0, 1, 0.05f, "Pull back = wheelie, the harder you pull the higher.");
+        F("wheelie_max_deg", "Wheelie max angle", () => WheelieMaxDeg, v => WheelieMaxDeg = v, 10, 89, 1);
+        F("wheelie_loop_deg", "Wheelie loop-out angle", () => WheelieLoopDeg, v => WheelieLoopDeg = v, 30, 120, 1);
+        F("wheelie_kp", "Wheelie stiffness", () => WheelieKp, v => WheelieKp = v, 0, 120, 1);
+        F("wheelie_kd", "Wheelie damping", () => WheelieKd, v => WheelieKd = v, 0, 40, 0.5f);
+        F("stoppie_assist", "Stoppie assist", () => StoppieAssist, v => StoppieAssist = v, 0, 1, 0.05f, "Push forward + brake = stoppie.");
+        F("stoppie_max_deg", "Stoppie max angle", () => StoppieMaxDeg, v => StoppieMaxDeg = v, 5, 80, 1);
+        F("stoppie_loop_deg", "Stoppie flip angle", () => StoppieLoopDeg, v => StoppieLoopDeg = v, 20, 120, 1);
+        F("landing_absorb", "Landing absorb", () => LandingAbsorb, v => LandingAbsorb = v, 0, 1, 0.05f, "Cancels spin on touchdown (forgiving landings).");
+        F("burnout_yaw_torque", "Donut pivot torque", () => BurnoutYawTorque, v => BurnoutYawTorque = v, 0, 2000, 10);
+        F("burnout_push", "Burnout push", () => BurnoutPush, v => BurnoutPush = v, 0, 1, 0.05f, "Share of the spinning rear tyre's force that shoves the bike (higher = creeps forward).");
+        Dbg.Bool("bike.burnout", "Burnouts / donuts", () => BurnoutEnabled, v => BurnoutEnabled = v, "Throttle + brake while stopped; steer to pivot.", owner, persist: true, category: "Bike tuning");
         F("wheel_reaction_scale", "Rev/brake pitch effect", () => WheelReactionScale, v => WheelReactionScale = v, 0, 5, 0.1f, "Revving lifts the nose, braking drops it (airborne).");
         F("air_pitch_torque", "Air pitch torque", () => AirPitchTorque, v => AirPitchTorque = v, 0, 2000, 10);
         F("air_yaw_torque", "Air yaw (whip) torque", () => AirYawTorque, v => AirYawTorque = v, 0, 1500, 10);

@@ -57,6 +57,11 @@ public partial class DirtBike : RigidBody3D
     public float VelPitchDeg;         // direction of travel, up = +
     public float YawRateDeg;          // deg/s, right turn = +
     public bool Grounded => Front.Grounded || Rear.Grounded;
+    /// <summary>Current ground trick, for the HUD and debug watches: "", "wheelie", "stoppie", "burnout".</summary>
+    public string Trick { get; private set; } = "";
+    /// <summary>Signed trick angle in degrees (wheelie/stoppie height vs the ground).</summary>
+    public float TrickAngleDeg { get; private set; }
+    public bool Burnout { get; private set; }
     public float AirTime { get; private set; }
     public float LastAirTime { get; private set; }
     public bool Crashed { get; private set; }
@@ -86,6 +91,7 @@ public partial class DirtBike : RigidBody3D
         ContinuousCd = true;
         CenterOfMassMode = CenterOfMassModeEnum.Custom;
         AngularDampMode = DampMode.Replace;
+        T.ApplyPreset(1); // Arcade by default; captured as the cvar defaults below
         ApplyPhysicalTuning();
 
         // Body collider sits above the wheels: only touches the ground in a crash or a huge bottom-out.
@@ -127,7 +133,7 @@ public partial class DirtBike : RigidBody3D
         {
             _traceLeft -= (float)delta;
             if (_traceTick++ % 6 == 0)
-                Dbg.Log($"[trace] z={GlobalPosition.Z,6:0.0} v={SpeedMs * 3.6f,4:0} air={AirTime:0.00} pitch={PitchDeg,4:0} travel={VelPitchDeg,4:0} pRate={Mathf.RadToDeg(AngularVelocity.Dot(GlobalTransform.Basis.X)),5:0} lean={LeanDeg,4:0} yawRate={YawRateDeg,4:0} F={(Front.Grounded ? Front.Compression.ToString("0.00") : "air ")} R={(Rear.Grounded ? Rear.Compression.ToString("0.00") : "air ")} thr={InThrottle:0.0} brk={InBrake:0.0} st={InSteer:0.0} lf={InLeanFwd:0.0}");
+                Dbg.Log($"[trace] z={GlobalPosition.Z,6:0.0} v={SpeedMs * 3.6f,4:0} air={AirTime:0.00} pitch={PitchDeg,4:0} travel={VelPitchDeg,4:0} pRate={Mathf.RadToDeg(AngularVelocity.Dot(GlobalTransform.Basis.X)),5:0} lean={LeanDeg,4:0} yawRate={YawRateDeg,4:0} hdg={Mathf.RadToDeg(GlobalRotation.Y),4:0} F={(Front.Grounded ? Front.Compression.ToString("0.00") : "air ")} R={(Rear.Grounded ? Rear.Compression.ToString("0.00") : "air ")} thr={InThrottle:0.0} brk={InBrake:0.0} st={InSteer:0.0} lf={InLeanFwd:0.0}");
         }
         if (!PlayerControlled) return;
         bool alive = !Crashed;
@@ -195,6 +201,10 @@ public partial class DirtBike : RigidBody3D
         _lastSurfaceGrip = Rear.Grounded ? Rear.Grip / Mathf.Max(T.Grip, 0.01f) : _lastSurfaceGrip;
         float speed = Mathf.Abs(SpeedMs);
         TopSpeed = Mathf.Max(TopSpeed, speed);
+        // Burnout: throttle + brake while (nearly) stopped. The front brake holds, the rear
+        // brake lets go and traction assist steps aside so the back wheel spins up.
+        Burnout = T.BurnoutEnabled && !Crashed && Rear.Grounded && Front.Grounded && speed < 3f && InThrottle > 0.5f && InBrake > 0.5f;
+        _rearBrakeNow = Burnout ? 0f : InRearBrake;
 
         // ---- balance & steering
         // The stick asks for a lean angle (capped by what the tyres can hold). The front wheel
@@ -235,12 +245,16 @@ public partial class DirtBike : RigidBody3D
         state.ApplyCentralForce(-v * v.Length() * T.AeroDrag);
 
         // ---- lean controller
-        float rollRate = state.AngularVelocity.Dot(fwd);
+        // Roll about the bike's own axis on two wheels; on one wheel or in the air the bike can be
+        // pitched steeply (wheelie, stoppie, flip) and that axis would turn roll torque into yaw,
+        // so use the level heading instead.
+        Vector3 rollAxis = Front.Grounded && Rear.Grounded ? fwd : Vector3.Up.Cross(rightFlat).Normalized();
+        float rollRate = state.AngularVelocity.Dot(rollAxis);
         float assist = Grounded ? 1f : T.AirRollAssist;
         if (Grounded && speed < 3f) assist = Mathf.Max(assist, T.LowSpeedBalance);
         if (Crashed) assist = 0f;
         float rollAcc = (T.LeanKp * (targetLean - roll) - T.LeanKd * rollRate) * assist;
-        state.ApplyTorque(fwd * rollAcc * Inertia.Z);
+        state.ApplyTorque(rollAxis * rollAcc * Inertia.Z);
 
         // ---- yaw stability: damp rotation beyond what the steering geometry asks for
         // (stops throttle-on spin-outs; lower it for bigger slides).
@@ -265,11 +279,74 @@ public partial class DirtBike : RigidBody3D
         float trajRate = speed3 > 2f ? -g * Mathf.Cos(velPitch) / speed3 : 0f;
         int wheelsDown = (Front.Grounded ? 1 : 0) + (Rear.Grounded ? 1 : 0);
 
+        string trick = "";
+        float trickAngle = 0f;
+        float brakeScale = 1f;
         if (!Crashed)
         {
-            if (wheelsDown == 2)
+            // Touchdown: legs soak up leftover spin so slightly-off landings stick.
+            if (wheelsDown > 0 && !_wasGroundedLastTick && AirTime > 0.25f && T.LandingAbsorb > 0f)
             {
-                state.ApplyTorque(-rightFlat * InLeanFwd * T.GroundPitchTorque);
+                float rollRateNow = state.AngularVelocity.Dot(fwd);
+                state.AngularVelocity -= (rightFlat * pitchRate + fwd * rollRateNow) * T.LandingAbsorb;
+                pitchRate *= 1f - T.LandingAbsorb;
+            }
+
+            // Stick back = pull (wheelie), stick forward = push (stoppie); small dead zone.
+            float pull = Mathf.Clamp((-InLeanFwd - 0.15f) / 0.85f, 0f, 1f);
+            float push = Mathf.Clamp((InLeanFwd - 0.15f) / 0.85f, 0f, 1f);
+            bool wheelie = T.WheelieAssist > 0f && Rear.Grounded && speed > 1.5f && !Burnout && (pull > 0f || !Front.Grounded);
+            bool stoppie = !wheelie && T.StoppieAssist > 0f && Front.Grounded && ((speed > 2f && InBrake > 0.3f && push > 0f) || !Rear.Grounded);
+
+            if (wheelie || stoppie)
+            {
+                // On one wheel nothing else stops the free end swinging round: the rider keeps it
+                // pointing where the front wheel steers.
+                float yawRateNow = state.AngularVelocity.Dot(upNR);
+                float geoRate = -SpeedMs * Mathf.Tan(SteerAngle) / T.Wheelbase;
+                float a = wheelie ? T.WheelieAssist : T.StoppieAssist;
+                state.ApplyTorque(-upNR * (yawRateNow - geoRate) * T.YawStability * 1.5f * a * Inertia.Y);
+                // A front-brake stoppie is yaw-unstable (the braking force tries to swap the ends),
+                // so also spring the nose toward the direction of travel.
+                Vector3 velFlat = new(state.LinearVelocity.X, 0f, state.LinearVelocity.Z);
+                if (stoppie && velFlat.LengthSquared() > 1f)
+                {
+                    Vector3 fwdFlat = new Vector3(fwd.X, 0f, fwd.Z).Normalized();
+                    float headingErr = fwdFlat.SignedAngleTo(velFlat.Normalized(), Vector3.Up);
+                    state.ApplyTorque(Vector3.Up * headingErr * 100f * a * Inertia.Y);
+                }
+            }
+
+            if (wheelie)
+            {
+                // Wheelie PD: the pull sets the angle (vs the ground under the back wheel), the throttle
+                // has to back it up. Released, it sets the front down gently.
+                float slope = Mathf.Atan2(-Rear.Normal.Dot(new Vector3(fwd.X, 0, fwd.Z).Normalized()), Rear.Normal.Y);
+                float angle = pitch - slope;
+                float target = pull * Mathf.DegToRad(T.WheelieMaxDeg) * Mathf.Clamp(0.3f + InThrottle, 0f, 1f);
+                float acc = T.WheelieKp * (target - angle) - T.WheelieKd * pitchRate;
+                state.ApplyTorque(rightFlat * acc * Inertia.X * T.WheelieAssist);
+                if (!Front.Grounded) { trick = "wheelie"; trickAngle = Mathf.RadToDeg(angle); }
+                if (Mathf.RadToDeg(angle) > T.WheelieLoopDeg) Crash($"looped out ({Mathf.RadToDeg(angle):0}°)");
+            }
+            else if (stoppie)
+            {
+                float slope = Mathf.Atan2(-Front.Normal.Dot(new Vector3(fwd.X, 0, fwd.Z).Normalized()), Front.Normal.Y);
+                float angle = slope - pitch; // + = rear wheel up
+                float target = speed > 2f ? push * Mathf.DegToRad(T.StoppieMaxDeg) * Mathf.Clamp(InBrake, 0f, 1f) : 0f;
+                float acc = T.WheelieKp * (target - angle) + T.WheelieKd * pitchRate;
+                // The rider eases the front brake as the rear climbs past the target (applied next tick).
+                float over = Mathf.RadToDeg(angle - target) + Mathf.RadToDeg(-pitchRate) * 0.15f;
+                brakeScale = Mathf.Clamp(1f - over / 12f, 0f, 1f);
+                state.ApplyTorque(-rightFlat * acc * Inertia.X * T.StoppieAssist);
+                if (!Rear.Grounded) { trick = "stoppie"; trickAngle = Mathf.RadToDeg(angle); }
+                if (Mathf.RadToDeg(angle) > T.StoppieLoopDeg) Crash($"went over the bars ({Mathf.RadToDeg(angle):0}°)");
+            }
+            else if (wheelsDown == 2)
+            {
+                // Faded out at a standstill: leaning on the bars of a stopped bike shouldn't
+                // pitch it (and it made the parked tyres creep round).
+                state.ApplyTorque(-rightFlat * InLeanFwd * T.GroundPitchTorque * Mathf.Clamp((speed - 0.5f) / 1.5f, 0f, 1f));
             }
             else if (wheelsDown == 1)
             {
@@ -287,17 +364,34 @@ public partial class DirtBike : RigidBody3D
                     pitchRate -= excess * T.TakeoffAbsorb;
                 }
                 // Assist: hold the nose on the trajectory, offset by the stick (back = nose up).
+                // With stick override the assist lets go while you push, so you can flip it.
+                float stick = Mathf.Abs(InLeanFwd);
+                float assistW = T.AirPitchAssist * (1f - stick * T.AirStickOverride);
                 float target = velPitch - InLeanFwd * Mathf.DegToRad(T.AirPitchRangeDeg);
                 float acc = T.AirPitchKp * Mathf.AngleDifference(pitch, target) - T.AirPitchKd * (pitchRate - trajRate);
-                state.ApplyTorque(rightFlat * acc * T.AirPitchAssist * Inertia.X);
+                state.ApplyTorque(rightFlat * acc * assistW * Inertia.X);
+                // After a manual rotation, releasing the stick stops the spin (relative to the arc).
+                if (stick > 0.3f) _airManual = true;
+                if (_airManual) state.ApplyTorque(-rightFlat * (pitchRate - trajRate) * T.AirHoldDamp * (1f - stick) * Inertia.X);
                 // Direct rider input on top (works even with the assist off).
                 state.ApplyTorque(-rightFlat * InLeanFwd * T.AirPitchTorque);
                 state.ApplyTorque(upNR * -InSteer * T.AirYawTorque);
                 state.ApplyTorque(rightFlat * _wheelReactionTorque);
             }
+
+            if (Burnout)
+            {
+                // Pivot around the held front wheel: steer swings the back out (donut).
+                state.ApplyTorque(upNR * -InSteer * T.BurnoutYawTorque);
+                trick = "burnout";
+            }
         }
+        Trick = trick;
+        TrickAngleDeg = trickAngle;
+        _frontBrakeScale = T.StoppieAssist > 0f ? Mathf.Lerp(1f, brakeScale, T.StoppieAssist) : 1f;
         _wheelReactionTorque = 0f;
         _wasGroundedLastTick = wheelsDown > 0;
+        if (wheelsDown > 0) _airManual = false;
 
         // ---- air time / landings
         if (Grounded)
@@ -347,6 +441,9 @@ public partial class DirtBike : RigidBody3D
     private bool _wasAirborne;
     private bool _wasGroundedLastTick = true;
     private float _wheelReactionTorque;
+    private float _rearBrakeNow;
+    private bool _airManual;
+    private float _frontBrakeScale = 1f;
     private float _lastSurfaceGrip = 1f;
 
     private void SimWheel(PhysicsDirectBodyState3D state, PhysicsDirectSpaceState3D space, Godot.Collections.Array<Rid> exclude,
@@ -368,7 +465,7 @@ public partial class DirtBike : RigidBody3D
             w.Compression = Mathf.MoveToward(w.Compression, 0, dt * 2f);
             // free wheel: slowly spin down; the rear still gets engine torque (revving in the air)
             float before = w.Omega;
-            if (isRear) w.Omega = Mathf.Max(0f, w.Omega + (driveTorque - Mathf.Sign(w.Omega) * (InRearBrake * T.RearBrakeTorque + 2f)) / T.WheelInertia * dt);
+            if (isRear) w.Omega = Mathf.Max(0f, w.Omega + (driveTorque - Mathf.Sign(w.Omega) * (_rearBrakeNow * T.RearBrakeTorque + 2f)) / T.WheelInertia * dt);
             else w.Omega *= 1f - Mathf.Min(1f, (0.3f + InBrake * 20f) * dt);
             // Reaction torque on the chassis: spinning a wheel up pitches the nose up, braking it
             // pitches the nose down (the classic "rev / tap the rear brake in the air").
@@ -427,6 +524,11 @@ public partial class DirtBike : RigidBody3D
         float latDenom = Mathf.Max(Mathf.Abs(vLong), T.LatLowSpeed) * Mathf.Tan(Mathf.DegToRad(T.LatPeakSlipDeg));
         float latGrip = isRear ? T.RearLatGrip : T.FrontLatGrip;
         float fy = -Mathf.Clamp(vLat / latDenom, -1f, 1f) * maxF * latGrip;
+        // Near standstill the slip-angle curve is so steep that one 120 Hz step overshoots and the
+        // tyres chatter (the parked bike slowly twists). Cap the force at what stops the sideways
+        // motion of this end of the bike in one step.
+        float endMass = Inertia.Y / (0.25f * T.Wheelbase * T.Wheelbase);
+        fy = Mathf.Clamp(fy, -Mathf.Abs(vLat) * endMass / dt, Mathf.Abs(vLat) * endMass / dt);
         w.SlipAngleDeg = Mathf.RadToDeg(Mathf.Atan2(vLat, Mathf.Max(Mathf.Abs(vLong), 0.5f)));
 
         // ---- longitudinal
@@ -435,9 +537,9 @@ public partial class DirtBike : RigidBody3D
         {
             const int sub = 8;
             float h = dt / sub, sum = 0f;
-            float brakeT = InRearBrake * T.RearBrakeTorque;
+            float brakeT = _rearBrakeNow * T.RearBrakeTorque;
             float r = T.WheelRadius;
-            if (driveTorque > 0f && T.TractionControl > 0f)
+            if (driveTorque > 0f && T.TractionControl > 0f && !Burnout)
             {
                 // Arcade assist: cap drive torque near what the tyre can put down. Any surplus
                 // spins the wheel up, so TC 1 = just under the grip limit, lower = more roost.
@@ -466,7 +568,7 @@ public partial class DirtBike : RigidBody3D
         }
         else
         {
-            float brake = InBrake * T.FrontBrakeForce;
+            float brake = InBrake * T.FrontBrakeForce * _frontBrakeScale;
             float lowSpeed = Mathf.Clamp(Mathf.Abs(vLong) / 0.5f, 0f, 1f);
             fx = -Mathf.Sign(vLong) * Mathf.Min(brake, maxF * 0.98f) * lowSpeed;
             // brake hold at standstill
@@ -476,6 +578,15 @@ public partial class DirtBike : RigidBody3D
         }
         fx -= vLong * T.RollingResistance;
 
+        // Burnout: a tyre spinning far faster than the ground has almost no side grip
+        // (combined slip: the force points along the slip velocity), so the back swings round.
+        if (isRear && Burnout)
+        {
+            float spinSlip = Mathf.Abs(w.Omega * T.WheelRadius - vLong);
+            float fyMax = maxF * Mathf.Abs(vLat) / Mathf.Max(0.3f, Mathf.Sqrt(vLat * vLat + spinSlip * spinSlip));
+            fy = Mathf.Clamp(fy, -fyMax, fyMax);
+        }
+
         // ---- friction circle
         float total = Mathf.Sqrt(fx * fx + fy * fy);
         if (total > maxF && total > 1e-3f) { float s = maxF / total; fx *= s; fy *= s; }
@@ -483,6 +594,9 @@ public partial class DirtBike : RigidBody3D
 
         Vector3 tyre = wf * fx + side * fy;
         state.ApplyForce(side * fy, applyRel);
+        // Burnout: the spinning tyre still eats its grip (lateral slides out) but only a share
+        // of it pushes, so the held front wheel stays put.
+        if (isRear && Burnout) fx *= T.BurnoutPush;
         state.ApplyForce(wf * fx, applyLongRel);
 
         // ---- terrain feedback (packing, grass wear, ruts)
@@ -643,6 +757,7 @@ public partial class DirtBike : RigidBody3D
         Dbg.Watch("bike.grip", () => $"F {Front.Grip:0.00}  R {Rear.Grip:0.00}", this);
         Dbg.Watch("bike.pitch", () => $"{PitchDeg,5:0.0}°  travel {VelPitchDeg,5:0.0}°  yaw rate {YawRateDeg,5:0}°/s", this);
         Dbg.Watch("bike.air", () => Grounded ? $"last {LastAirTime:0.00}s  best {BestAirTime:0.00}s" : $"AIR {AirTime:0.00}s", this);
+        Dbg.Watch("bike.trick", () => Trick == "" ? "-" : Trick == "burnout" ? $"burnout  rear slip {Rear.SlipRatio:0.0}" : $"{Trick} {TrickAngleDeg:0}°", this);
         Dbg.Watch("bike.state", () => Crashed ? "CRASHED" : Frozen ? "frozen" : PlayerControlled ? "ok" : "AI/fixed input", this);
     }
 }

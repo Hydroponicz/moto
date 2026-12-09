@@ -36,8 +36,18 @@ godot --path . -- --exec "terrain.view Grip; bike.debug_draw 1; game.timescale 0
 | | PS5 controller | Keyboard / mouse |
 |---|---|---|
 | **Ride** | R2 throttle · L2 brake · ○ rear brake (hold in a turn to slide the back out) · L-stick steer (X) and rider lean (Y) · R-stick look · R3 camera · Create reset · L1/R1 shift (manual box) | W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Q/E shift |
+| **Tricks** (Arcade preset) | Pull L-stick back + R2 = wheelie (pull harder = higher, too far loops out) · push forward + L2 = stoppie · R2 + L2 while stopped = burnout, add steer for a donut · in the air hold back/forward to flip, let go to stop rotating | K + W wheelie · I + S stoppie · W + S while stopped (A/D for a donut) · I/K in the air |
 | **Build** | L-stick move cursor · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · D-pad ←→ brush size, ↑↓ strength | Mouse aim · WASD move · MMB drag or Q/E orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · `[` `]` size · `-` `=` strength |
 | **Global** | △ switch ride/build · Options pause · **touchpad click** (or L3+R3) debug trainer | Tab ride/build · Esc pause · **`** or F1 debug console |
+
+## Handling presets
+
+`bike.preset` (trainer tab **Bike**) switches between two complete tunings. Switching resets every `bike.*` value to that preset's defaults.
+
+- **Arcade** (default): open-world action-game feel. Quick, planted steering with lots of grip, stick-driven wheelies and stoppies, burnouts and donuts, manual flips that stop when you release the stick, and forgiving landings.
+- **Sim**: closer to a real 450. Wheelies and stoppies come only from weight transfer, and the air assist keeps the nose on the arc.
+
+If you saved tuning before the presets existed, run `cvars.reset bike.; cvars.save` once. Otherwise your old saved values override the Arcade defaults.
 
 ## Debug trainer and console
 
@@ -57,6 +67,7 @@ terrain.stamp tabletop 1.5 drop a feature ahead of the bike / at the build curso
 bike.launch                fling the bike to test landings
 bike.trace 5               log speed / pitch vs travel / lean / yaw rate / suspension every 50 ms
 bike.input 1 0 1           hold fixed throttle/brake/steer (repeatable tests); bike.player_control 1 to undo
+bike.preset Sim            switch handling preset (Arcade / Sim)
 game.timescale 0.25        slow motion
 bike.grip *=1.2            relative edits: +=, -=, *=
 cvars.save                 persist tuning to user://debug_cvars.cfg (auto-loaded next run)

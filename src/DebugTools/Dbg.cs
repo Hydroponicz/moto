@@ -254,7 +254,8 @@ public static class Dbg
         }
         if (!cfg.HasSection("cvars")) return 0;
         int n = 0;
-        foreach (var key in cfg.GetSectionKeys("cvars"))
+        // Presets reset a whole group, so they load before the individual values they cover.
+        foreach (var key in cfg.GetSectionKeys("cvars").OrderBy(k => k.EndsWith(".preset", StringComparison.OrdinalIgnoreCase) ? 0 : 1))
         {
             if (prefix != null && !key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
             var e = Find(key);
