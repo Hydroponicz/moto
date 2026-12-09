@@ -185,13 +185,22 @@ public partial class DirtBike : RigidBody3D
         var xf = state.Transform;
         var b = xf.Basis.Orthonormalized();
         Vector3 fwd = -b.Z, up = b.Y;
+        // Level "right" axis. fwd × up flips sign as the nose goes past vertical (back/front flips)
+        // and is undefined at vertical, so near vertical use the bike's own side axis, and always
+        // keep it on the same side as the bike's right. Otherwise the lean reading jumps 180° mid-flip
+        // and the balance controller rolls the bike over sideways.
         Vector3 rightFlat = fwd.Cross(Vector3.Up);
-        rightFlat = rightFlat.LengthSquared() < 1e-3f ? b.X : rightFlat.Normalized();
+        if (rightFlat.LengthSquared() < 0.04f) rightFlat = new Vector3(b.X.X, 0f, b.X.Z);
+        if (rightFlat.Dot(b.X) < 0f) rightFlat = -rightFlat;
+        rightFlat = rightFlat.LengthSquared() < 1e-4f ? b.X : rightFlat.Normalized();
+        Vector3 headingFlat = Vector3.Up.Cross(rightFlat).Normalized(); // level travel direction of the bike
         Vector3 upNR = rightFlat.Cross(fwd).Normalized(); // bike up with lean removed
         Vector3 com = state.CenterOfMass;                  // offset from origin, global orientation
 
         SpeedMs = state.LinearVelocity.Dot(fwd);
-        PitchDeg = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(fwd.Y, -1f, 1f)));
+        // Full ±180° pitch (asin would fold back at 90° and confuse the air assist mid-flip).
+        float pitch = Mathf.Atan2(fwd.Y, fwd.Dot(headingFlat));
+        PitchDeg = Mathf.RadToDeg(pitch);
         {
             Vector3 lv = state.LinearVelocity;
             float horiz = new Vector2(lv.X, lv.Z).Length();
@@ -248,7 +257,7 @@ public partial class DirtBike : RigidBody3D
         // Roll about the bike's own axis on two wheels; on one wheel or in the air the bike can be
         // pitched steeply (wheelie, stoppie, flip) and that axis would turn roll torque into yaw,
         // so use the level heading instead.
-        Vector3 rollAxis = Front.Grounded && Rear.Grounded ? fwd : Vector3.Up.Cross(rightFlat).Normalized();
+        Vector3 rollAxis = Front.Grounded && Rear.Grounded ? fwd : headingFlat;
         float rollRate = state.AngularVelocity.Dot(rollAxis);
         float assist = Grounded ? 1f : T.AirRollAssist;
         if (Grounded && speed < 3f) assist = Mathf.Max(assist, T.LowSpeedBalance);
@@ -271,7 +280,6 @@ public partial class DirtBike : RigidBody3D
         // ---- rider weight shift / air control
         // Pitch is measured about the flat right axis: + = nose up.
         float pitchRate = state.AngularVelocity.Dot(rightFlat);
-        float pitch = Mathf.Asin(Mathf.Clamp(fwd.Y, -1f, 1f));
         Vector3 vel3 = state.LinearVelocity;
         float speed3 = vel3.Length();
         float velPitch = speed3 > 1f ? Mathf.Atan2(vel3.Y, new Vector2(vel3.X, vel3.Z).Length()) : pitch;

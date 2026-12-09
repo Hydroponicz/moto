@@ -55,6 +55,7 @@ All of these are 0 or off in Sim, and each has its own `bike.*` cvar.
 - **Air.** `AirStickOverride` fades the trajectory assist while the stick is held, so you can flip. Once the stick has been used in a jump, `AirHoldDamp` stops rotation when it's released.
 - **Landing.** `LandingAbsorb` cancels a share of pitch and roll spin on touchdown after more than 0.25 s of air.
 - **Burnout.** Throttle plus brake below 3 m/s. The rear brake and traction assist let go, only `BurnoutPush` of the rear force moves the bike, the spinning tyre loses side grip (combined slip), and steer adds `BurnoutYawTorque` for donuts.
+- **Level frame through flips.** `rightFlat` (level right axis) is kept on the same side as the bike's own right axis, and falls back to it near vertical, so it never flips as the nose passes 90°. Pitch is measured over the full ±180° against `headingFlat`. Without this, the lean reading jumped 180° mid-flip and the balance controller rolled the bike sideways.
 - **Roll axis.** With one wheel down or in the air, the lean controller rolls about the level heading instead of the bike's pitched forward axis, so roll torque doesn't leak into yaw during wheelies, stoppies and flips.
 
 ## Debug system contract

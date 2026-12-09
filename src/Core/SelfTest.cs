@@ -239,23 +239,33 @@ public partial class SelfTest : Node
 
             if (bike.T.AirStickOverride > 0.5f)
             {
-                // Manual backflip: launch and hold the stick back.
+                // Manual backflip: launch, hold the stick back for one full turn, then let go.
+                // Regression: past vertical the level frame used to flip and roll the bike sideways.
                 bike.TeleportTo(new Vector3(18, 0, 55), Basis.Identity);
                 await Wait(1.0);
                 bike.InThrottle = 0.5f;
-                await Wait(1.0);
+                await Wait(1.5);
                 bike.InThrottle = 0f;
+                float yawFlip0 = bike.GlobalRotation.Y;
                 Dbg.Execute("bike.launch");
-                float rotated = 0;
-                for (int i = 0; i < 40; i++)
+                float rotated = 0, worstLean = 0;
+                for (int i = 0; i < 60; i++)
                 {
-                    await Wait(0.05);
-                    if (!bike.Grounded) { bike.InLeanFwd = -1f; rotated += Mathf.RadToDeg(bike.AngularVelocity.Dot(bike.GlobalBasis.X)) * 0.05f; }
+                    await Wait(0.02);
+                    if (!bike.Grounded)
+                    {
+                        bike.InLeanFwd = rotated < 330f ? -1f : 0f;
+                        rotated += Mathf.RadToDeg(bike.AngularVelocity.Dot(bike.GlobalBasis.X)) * 0.02f;
+                        worstLean = Mathf.Max(worstLean, Mathf.Abs(bike.LeanDeg));
+                    }
                     else if (i > 5) break;
                 }
                 bike.InLeanFwd = 0;
-                Dbg.Log($"  manual flip: rotated {rotated:0}° nose-up in the air");
-                Check(rotated > 120f, "stick back in the air can rotate the bike past 120°");
+                // Heading measured right side up (after the flip), so Euler wrap while inverted doesn't matter.
+                float flipYaw = Mathf.RadToDeg(Mathf.Abs(Mathf.AngleDifference(yawFlip0, bike.GlobalRotation.Y)));
+                Dbg.Log($"  manual flip: rotated {rotated:0}° nose-up, worst lean {worstLean:0}°, heading change {flipYaw:0}°, crashed={bike.Crashed}");
+                Check(rotated > 300f, "stick back in the air completes a backflip");
+                Check(worstLean < 25f && flipYaw < 25f, "backflip stays in plane (no sideways roll or twist)");
                 bike.ResetToSafe();
                 await Wait(1.0);
             }
