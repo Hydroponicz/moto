@@ -46,7 +46,8 @@ public partial class TerraformTool : Node3D
     public string StockWarning { get; private set; } = "";
     private float _warnTime;
 
-    private void Warn(string msg)
+    /// <summary>Show a stockpile warning (HUD + red ring) for a moment, with a rumble when it first appears.</summary>
+    public void Warn(string msg)
     {
         if (_warnTime <= 0f) GameInput.Rumble(0.15f, 0.25f, 0.12f);
         StockWarning = msg;
@@ -107,8 +108,11 @@ public partial class TerraformTool : Node3D
 
     public override void _Process(double delta)
     {
-        if (!Active || Terrain == null) return;
         float dt = (float)delta;
+        // The excavator shares the stockpile and its warnings, so they time out even while this tool is idle.
+        _warnTime -= dt;
+        if (_warnTime <= 0f) StockWarning = "";
+        if (!Active || Terrain == null) return;
 
         // ---- camera orbit / zoom
         Vector2 look = GameInput.Vector(GameInput.LookLeft, GameInput.LookRight, GameInput.LookUp, GameInput.LookDown);
@@ -182,8 +186,6 @@ public partial class TerraformTool : Node3D
     {
         float dig = GameInput.Strength(GameInput.ToolDig);
         float dump = GameInput.Strength(GameInput.ToolDump);
-        _warnTime -= dt;
-        if (_warnTime <= 0f) StockWarning = "";
         if (_holdTime > 0f)
         {
             _holdTime -= dt;
@@ -227,7 +229,12 @@ public partial class TerraformTool : Node3D
         }
     }
 
-    private void AddStock(float v)
+    /// <summary>m³ the stockpile can still take.</summary>
+    public float StockRoom => InfiniteDirt ? float.MaxValue : Mathf.Max(0f, StockpileCapacity - Stockpile);
+    /// <summary>m³ on hand.</summary>
+    public float StockAvailable => InfiniteDirt ? 1e9f : Stockpile;
+
+    public void AddStock(float v)
     {
         if (InfiniteDirt) return;
         Stockpile = Mathf.Clamp(Stockpile + v, 0, StockpileCapacity);

@@ -9,6 +9,8 @@ using Moto.UI;
 namespace Moto.Core;
 
 public enum GameMode { Ride, Build }
+/// <summary>What build mode puts in your hands: the excavator, or the free "god hand" brush tools.</summary>
+public enum BuildTool { Excavator, Brush }
 
 /// <summary>
 /// Bootstraps the sandbox world in code: environment, terrain plot, bike, cameras, HUD, and
@@ -21,6 +23,9 @@ public partial class Main : Node3D
     public DirtBike Bike { get; private set; }
     public ChaseCamera ChaseCam { get; private set; }
     public TerraformTool Build { get; private set; }
+    public Excavator Excavator { get; private set; }
+    public ExcavatorCamera ExcavatorCam { get; private set; }
+    public BuildTool Tool { get; private set; } = BuildTool.Excavator;
     public GameHud Hud { get; private set; }
     public GameMode Mode { get; private set; } = GameMode.Ride;
 
@@ -54,7 +59,13 @@ public partial class Main : Node3D
         Build = new TerraformTool { Name = "Build", Terrain = Terrain };
         AddChild(Build);
 
-        Hud = new GameHud { Bike = Bike, Build = Build, IsBuildMode = () => Mode == GameMode.Build };
+        Excavator = new Excavator { Name = "Excavator", Terrain = Terrain, Store = Build };
+        AddChild(Excavator);
+        Excavator.Teleport(new Vector3(9, 0, 12), 0f);   // parked beside the start pad
+        ExcavatorCam = new ExcavatorCamera { Name = "ExcavatorCam", Target = Excavator, Terrain = Terrain };
+        AddChild(ExcavatorCam);
+
+        Hud = new GameHud { Bike = Bike, Build = Build, Excavator = Excavator, IsBuildMode = () => Mode == GameMode.Build, IsExcavator = () => Tool == BuildTool.Excavator };
         AddChild(Hud);
         Bike.Landed += air => { if (air > 0.8f) Hud.Flash($"{air:0.00}s AIR", 1.2); };
         Bike.Bailed += () => Hud.Flash("BAIL!", 1.4);
@@ -71,6 +82,53 @@ public partial class Main : Node3D
     {
         if (GameInput.Pressed(GameInput.ModeToggle))
             SetMode(Mode == GameMode.Ride ? GameMode.Build : GameMode.Ride);
+        else if (Mode == GameMode.Build && GameInput.Pressed(GameInput.BuildToolToggle))
+            SetBuildTool(Tool == BuildTool.Excavator ? BuildTool.Brush : BuildTool.Excavator);
+    }
+
+    /// <summary>Distance beyond which entering build mode brings the excavator over to the bike.</summary>
+    public float ExcavatorCallDistance = 45f;
+
+    /// <summary>Park the excavator beside the bike, facing the same way.</summary>
+    public void ExcavatorToBike()
+    {
+        var xf = Bike.GlobalTransform;
+        var fwd = -xf.Basis.Z; fwd.Y = 0;
+        fwd = fwd.LengthSquared() < 1e-4f ? Vector3.Forward : fwd.Normalized();
+        var right = new Vector3(-fwd.Z, 0, fwd.X);
+        Excavator.Teleport(xf.Origin + right * 6f - fwd * 2f, Mathf.Atan2(-fwd.X, -fwd.Z));
+    }
+
+    public void SetBuildTool(BuildTool tool)
+    {
+        if (Mode == GameMode.Build && tool != Tool)
+        {
+            Tool = tool;
+            EnterBuildTool(fromRide: false);
+        }
+        else Tool = tool;
+    }
+
+    private void EnterBuildTool(bool fromRide)
+    {
+        if (Tool == BuildTool.Excavator)
+        {
+            Build.SetActive(false);
+            if (fromRide && Excavator.GlobalPosition.DistanceTo(Bike.GlobalPosition) > ExcavatorCallDistance) ExcavatorToBike();
+            Excavator.Active = true;
+            ExcavatorCam.MakeCurrent();
+            ExcavatorCam.Snap();
+        }
+        else
+        {
+            Excavator.Active = false;
+            if (fromRide)
+            {
+                var fwd = -Bike.GlobalTransform.Basis.Z;
+                Build.SetActive(true, Bike.GlobalPosition + new Vector3(fwd.X, 0, fwd.Z).Normalized() * 8f, Mathf.Atan2(-fwd.X, -fwd.Z));
+            }
+            else Build.SetActive(true, Excavator.WorkPoint, Excavator.CabHeading);
+        }
     }
 
     public void SetMode(GameMode mode)
@@ -81,21 +139,23 @@ public partial class Main : Node3D
             Bike.PlayerControlled = false;
             Bike.InThrottle = Bike.InBrake = Bike.InRearBrake = Bike.InSteer = Bike.InLeanFwd = Bike.InLeanSide = 0;
             Bike.InBrake = 1f; // park it
-            var fwd = -Bike.GlobalTransform.Basis.Z;
-            Build.SetActive(true, Bike.GlobalPosition + new Vector3(fwd.X, 0, fwd.Z).Normalized() * 8f, Mathf.Atan2(-fwd.X, -fwd.Z));
+            EnterBuildTool(fromRide: true);
         }
         else
         {
             Build.SetActive(false);
+            Excavator.Active = false;
             Bike.PlayerControlled = true;
             ChaseCam.MakeCurrent();
             ChaseCam.Snap();
         }
     }
 
-    /// <summary>Where debug stamps go: the build cursor, or 6 m ahead of the bike.</summary>
+    /// <summary>Where debug stamps go: the build cursor or the excavator's bucket, or 6 m ahead of the bike.</summary>
     private Transform3D StampAnchor()
     {
+        if (Mode == GameMode.Build && Tool == BuildTool.Excavator)
+            return new Transform3D(Basis.FromEuler(new Vector3(0, Excavator.CabHeading, 0)), Terrain.Snap(Excavator.WorkPoint));
         if (Mode == GameMode.Build) return Build.AnchorTransform;
         var xf = Bike.GlobalTransform;
         var fwd = -xf.Basis.Z; fwd.Y = 0; fwd = fwd.Normalized();
@@ -141,6 +201,11 @@ public partial class Main : Node3D
     private void RegisterDebug()
     {
         Dbg.Enum("game.mode", "Mode", System.Enum.GetNames<GameMode>(), () => (int)Mode, v => SetMode((GameMode)v), "Ride / Build. Triangle or Tab switches.", this);
+        Dbg.Enum("game.build_tool", "Build tool", System.Enum.GetNames<BuildTool>(), () => (int)Tool, v => SetBuildTool((BuildTool)v),
+            "Excavator, or the free brush tools. L3 or B switches in build mode.", this);
+        Dbg.Float("excavator.call_distance", "Call excavator beyond (m)", () => ExcavatorCallDistance, v => ExcavatorCallDistance = v, 5f, 1000f, 5f,
+            "Entering build mode further than this from the excavator brings it over to the bike.", this, persist: true);
+        Dbg.Action("excavator.to_bike", "Excavator → bike", ExcavatorToBike, "Park the excavator beside the bike.", this);
         Dbg.Float("game.timescale", "Time scale", () => (float)Engine.TimeScale, v => Engine.TimeScale = v, 0.05f, 4f, 0.05f, "Slow-mo for inspecting jumps and crashes.", this);
         Dbg.Bool("game.pause", "Paused", () => GetTree().Paused, v => GetTree().Paused = v, null, this);
         Dbg.Action("game.step", "Step one physics frame", () =>

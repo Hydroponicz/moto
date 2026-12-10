@@ -49,6 +49,20 @@ public partial class GameInput : Node
     public const string BrushWeaker = "brush_weaker";
     public const string ZoomIn = "zoom_in";
     public const string ZoomOut = "zoom_out";
+    public const string BuildToolToggle = "build_tool_toggle";
+    // ---- excavator (dig/dump/level/tamp/smooth/water reuse the build tool actions)
+    public const string ExForward = "ex_forward";
+    public const string ExBack = "ex_back";
+    public const string ExTurnLeft = "ex_turn_left";
+    public const string ExTurnRight = "ex_turn_right";
+    public const string ExSwingLeft = "ex_swing_left";
+    public const string ExSwingRight = "ex_swing_right";
+    public const string ExReachOut = "ex_reach_out";
+    public const string ExReachIn = "ex_reach_in";
+    public const string ExRaise = "ex_raise";
+    public const string ExLower = "ex_lower";
+    public const string ExZoomIn = "ex_zoom_in";
+    public const string ExZoomOut = "ex_zoom_out";
     // ---- global
     public const string ModeToggle = "mode_toggle";
     public const string Pause = "pause";
@@ -178,6 +192,21 @@ public partial class GameInput : Node
         Bind(BrushWeaker, 0.5f, Btn(JoyButton.DpadDown), Key(Godot.Key.Minus));
         Bind(ZoomIn, 0.5f, Btn(JoyButton.RightShoulder), Mouse(MouseButton.WheelUp));
         Bind(ZoomOut, 0.5f, Btn(JoyButton.LeftShoulder), Mouse(MouseButton.WheelDown));
+        Bind(BuildToolToggle, 0.5f, Btn(JoyButton.LeftStick), Key(Godot.Key.B));
+
+        // Excavator: left stick drives the tracks, right stick swings the cab and reaches the arm.
+        Bind(ExForward, stick, Axis(JoyAxis.LeftY, -1), Key(Godot.Key.W));
+        Bind(ExBack, stick, Axis(JoyAxis.LeftY, 1), Key(Godot.Key.S));
+        Bind(ExTurnLeft, stick, Axis(JoyAxis.LeftX, -1), Key(Godot.Key.A));
+        Bind(ExTurnRight, stick, Axis(JoyAxis.LeftX, 1), Key(Godot.Key.D));
+        Bind(ExSwingLeft, stick, Axis(JoyAxis.RightX, -1), Key(Godot.Key.J));
+        Bind(ExSwingRight, stick, Axis(JoyAxis.RightX, 1), Key(Godot.Key.L));
+        Bind(ExReachOut, stick, Axis(JoyAxis.RightY, -1), Key(Godot.Key.I));
+        Bind(ExReachIn, stick, Axis(JoyAxis.RightY, 1), Key(Godot.Key.K));
+        Bind(ExRaise, 0.5f, Btn(JoyButton.RightShoulder), Key(Godot.Key.R));
+        Bind(ExLower, 0.5f, Btn(JoyButton.LeftShoulder), Key(Godot.Key.F));
+        Bind(ExZoomIn, 0.5f, Btn(JoyButton.DpadUp), Mouse(MouseButton.WheelUp), Key(Godot.Key.Z));
+        Bind(ExZoomOut, 0.5f, Btn(JoyButton.DpadDown), Mouse(MouseButton.WheelDown), Key(Godot.Key.X));
 
         // Global
         Bind(ModeToggle, 0.5f, Btn(JoyButton.Y), Key(Godot.Key.Tab));

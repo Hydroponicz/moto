@@ -8,6 +8,7 @@ Think *RollerCoaster Tycoon / Thrillville*, but with motocross tracks and a moto
 ## Status: milestone 1 (terrain and bike)
 
 - **Deformable terrain.** A 256 × 256 m plot at 0.5 m resolution, split into 32-cell chunks, each with its own mesh and trimesh collider. Dig, dump, flatten, smooth and pack tools track soil volume exactly through a dirt stockpile. Loose soil slumps until it settles at its angle of repose, and packed dirt can hold steeper faces. Tyres pack the soil and wear the grass away along the racing line. Tyres also press real ruts into a 10 cm detail layer: deep in mud and loose dirt, barely on packed ground. Soil heaps into berms and wheelspin throws roost, the ruts guide your wheels, and mud drags and slides. A terrain shader gives wet mud a patchy sheen and fills muddy ruts with standing water. The tyres throw roost clods, mud splash and dust, and the bike gets caked in mud. Tracks can be saved and loaded.
+- **Excavator.** △ puts you in a tracked excavator that builds the track for real: drive it with the left stick, swing the cab and reach the bucket with the right stick, R2 to dig and L2 to dump. You aim the bucket, not the joints: the boom and stick angles are solved for you, and the bucket rides at a carry height over whatever is under it, so it lifts itself over piles. Holding R2 keeps scooping deeper; ✕ levels to the height where you started (tabletops and landings), ○ tamps dirt so it holds steep faces, □ smooths. A full bucket overflows into the dirt stockpile and dumping keeps pouring from it, so you can dig here and build over there without shuttling back and forth (turn that off with `excavator.use_stockpile 0`). The tracks won't climb anything steeper than 32°. L3 switches to the free brush tools.
 - **Dirt bike physics.** Raycast suspension with separate bump and rebound damping. The tyre model uses slip angle and slip ratio with a friction circle, and grip changes with the surface: loose dirt, packed dirt or grass. The rear wheel has its own spin, driven by a torque curve through a 5-speed gearbox with an automatic clutch. The bike leans the physically correct amount for its speed and steer angle. Weight transfer gives you wheelies and nose dives, and you can pitch and whip the bike in the air. Crashes reset you to the last safe spot.
 - **Debug trainer and console.** Every feature registers its tweakables and actions in one place, and you can drive all of it from the controller.
 - **Self test.** A scripted run checks the bike and terrain automatically. It passes on Godot 4.7.2.
@@ -37,7 +38,8 @@ godot --path . -- --exec "terrain.view Grip; bike.debug_draw 1; game.timescale 0
 |---|---|---|
 | **Ride** | R2 throttle · L2 brake · ○ rear brake (hold in a turn to slide the back out) · L-stick steer (X) and rider lean (Y) · R-stick look · R3 camera · Create reset · L1/R1 shift (manual box) | W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Q/E shift |
 | **Tricks** (Arcade preset) | Pull L-stick back + R2 = wheelie (pull harder = higher, too far loops out) · push forward + L2 = stoppie · R2 + L2 while stopped = burnout, add steer for a donut · in the air hold back/forward to flip, let go to stop rotating | K + W wheelie · I + S stoppie · W + S while stopped (A/D for a donut) · I/K in the air |
-| **Build** | L-stick move cursor · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · Create water (makes mud) · D-pad ←→ brush size, ↑↓ strength | Mouse aim · WASD move · MMB drag or Q/E orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · 4 water · `[` `]` size · `-` `=` strength |
+| **Excavator** (build mode) | L-stick drive (tank turning) · R-stick swing cab ←→ / bucket out–in ↑↓ · R2 dig (hold to keep scooping) · L2 dump · R1/L1 raise/lower the bucket · ✕ level · ○ tamp · □ smooth · Create water · D-pad ←→ bucket spread, ↑↓ zoom · L3 brush tools | WASD drive · J/L swing · I/K reach · LMB dig · RMB dump · R/F raise/lower · 2 level · 3 tamp · 1 smooth · 4 water · `[` `]` spread · Z/X or wheel zoom · B brush tools |
+| **Brush tools** (build mode, L3) | L-stick move cursor · R-stick orbit · L1/R1 zoom · R2 dig · L2 dump · □ smooth · ✕ flatten · ○ pack · Create water (makes mud) · D-pad ←→ brush size, ↑↓ strength | Mouse aim · WASD move · MMB drag or Q/E orbit · wheel zoom · LMB dig · RMB dump · 1 smooth · 2 flatten · 3 pack · 4 water · `[` `]` size · `-` `=` strength · B excavator |
 | **Global** | △ switch ride/build · Options pause · **touchpad click** (or L3+R3) debug trainer | Tab ride/build · Esc pause · **`** or F1 debug console |
 
 ## Handling presets
@@ -73,6 +75,10 @@ terrain.view Ruts          colour ruts blue and berms red (also Moisture)
 terrain.wet 4              soak the ground ahead of the bike into mud
 terrain.stamp mudpit       drop a mud pit
 terrain.rut_face 55        build a steep muddy face and run tyres along it (rut check)
+excavator.to_bike          park the excavator beside the bike (it also comes over by itself when you press △ far away)
+excavator.hold dig 5       hold a bucket action for 5 s (dig/dump/level/tamp/smooth/water); excavator.aim 5 90 sets reach/swing
+excavator.use_stockpile 0  bucket-only: carry every load yourself (default on: overflow/pour via the stockpile)
+excavator.debug_draw 1     bucket target vs reached, reach circles, tracks (red = too steep to climb)
 build.infinite_dirt 1      dump without using the stockpile (normally you dig to collect dirt; you start with 200 m³)
 build.hold dump 10         hold a build tool at the cursor for 10 s (dig/dump/flatten/smooth/pack/water)
 spray.test 5               fire every tyre spray emitter for 5 s (check the look while parked)
@@ -100,8 +106,8 @@ src/Core/        Main bootstrap, GameInput (all bindings), physics layers, self 
 src/DebugTools/  Dbg registry (commands / cvars / watches), DebugConsole UI, DebugDraw
 src/Terrain/     TerrainData (pure data + save/load), TerrainChunk, DeformableTerrain, TerrainStamps
 src/Bike/        DirtBike physics, BikeTuning (all tunables), BikeVisual (placeholder model)
-src/Build/       TerraformTool – build mode brush (stand-in for the excavator)
-src/CameraRig/   ChaseCamera
+src/Build/       Excavator (tracks, arm IK, bucket tools), TerraformTool (brush tools + the shared dirt stockpile)
+src/CameraRig/   ChaseCamera, ExcavatorCamera
 src/UI/          GameHud
 docs/            ARCHITECTURE.md (design decisions), ROADMAP.md
 ```

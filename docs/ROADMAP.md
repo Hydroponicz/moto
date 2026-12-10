@@ -14,12 +14,17 @@ Each step ships with its own debug commands, trainer entries, watches and, where
 - [x] Mud visuals: terrain shader (wet sheen, glossy patches, puddles in ruts), roost/splash/dust particles, mud coat on the bike
 - [ ] Your feel-tuning pass on a real PS5 pad (use `cvars.diff bike.` to bake the results in)
 
-## 2. The excavator
-- Tracked base you drive, a rotating cab, and boom, stick and bucket on the sticks (two control schemes: ISO, and a simplified "arcade" mode)
-- The bucket digs through `DeformableTerrain.Dig`, and its fill level is its own small stockpile, dumped with `Dump`
-- Cutting edge packing: tamp with the back of the bucket (`Pack`), and back-drag to smooth
-- Fuel and wear hooks for the economy later
-- Debug: bucket volume watch, free fill, instant dig, show bucket contact
+## 2. The excavator (first pass done)
+- [x] Tracked base you drive (follows the ground, 32° climb limit, packs what it rolls over), a swinging cab, boom, stick and bucket
+- [x] Simplified "aim the bucket" controls with arm IK and automatic carry height over piles
+- [x] Bucket scoop cycle through `DeformableTerrain.Scoop`; pour with `Dump`; level, tamp, smooth, water; bucket overflow to the stockpile (assist, can be turned off)
+- [x] Excavator camera, HUD bucket gauge, warnings, falling dirt and dust
+- [x] Debug: `excavator.*` cvars, hold/aim/input/fill/empty/teleport commands, watches, debug draw, self-test checks
+- [ ] Your feel-tuning pass on the PS5 pad (`cvars.diff excavator.`)
+- [ ] Optional ISO / per-joint control scheme for players who want the real thing
+- [ ] Dozer blade for pushing berms; track marks; engine sound
+- [ ] Fuel and wear hooks for the economy later
+- [ ] Real model
 
 ## 3. Track definition
 - Riders need a route. Lay a centre-line spline with checkpoints on top of the shaped terrain

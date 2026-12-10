@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using Godot;
 using Moto.Bike;
+using Moto.Build;
 using Moto.DebugTools;
 using Moto.Terrain;
 
@@ -29,6 +30,165 @@ public partial class SelfTest : Node
     public override void _ExitTree() => Dbg.RemoveOwner(this);
 
     private async Task Wait(double seconds) => await ToSignal(GetTree().CreateTimer(seconds, false, true), SceneTreeTimer.SignalName.Timeout);
+
+    /// <summary>Drive, dig, dump, level and tamp with the excavator through its console commands.</summary>
+    private async Task ExcavatorTests(DeformableTerrain terrain)
+    {
+        var ex = Game.Excavator;
+        var build = Game.Build;
+        float stock0 = build.Stockpile; bool inf0 = build.InfiniteDirt, use0 = ex.UseStockpile;
+        build.InfiniteDirt = false;
+        build.Stockpile = 100f;
+        ex.UseStockpile = true;
+        ex.Load = 0f;
+        // Dirt in the excavator = bucket + stockpile; with the terrain it must always add up.
+        double Soil() => terrain.Data.TotalVolume() + ex.Load + build.Stockpile;
+
+        // Drive on flat ground, facing -Z.
+        ex.Teleport(new Vector3(60, 0, -50), 0f);
+        await Wait(0.5);
+        Vector3 p0 = ex.GlobalPosition;
+        Dbg.Execute("excavator.input 1 0");
+        await Wait(3.0);
+        float driveSpeed = ex.SpeedMs;
+        Dbg.Execute("excavator.input 0 0.6");
+        await Wait(1.5);
+        Dbg.Execute("excavator.input 0 0");
+        await Wait(1.0);
+        float moved = (ex.GlobalPosition - p0).Length();
+        float turned = Mathf.RadToDeg(Mathf.Abs(Mathf.AngleDifference(0f, ex.Yaw)));
+        float contact = ex.TrackContact();
+        Dbg.Log($"  excavator: {driveSpeed * 3.6f:0.0} km/h, moved {moved:0.0} m, turned {turned:0}°, track contact {contact * 100:0.0} cm");
+        Check(moved > 7f && turned > 30f, "excavator drives and turns on its tracks");
+        Check(Mathf.Abs(contact) < 0.04f, "excavator tracks rest on the ground");
+
+        // The arm puts the bucket where it's aimed.
+        ex.Teleport(new Vector3(60, 0, -50), 0f);
+        Dbg.Execute("excavator.aim 5 0 0");
+        await Wait(1.5);
+        var cab = ex.GlobalTransform;
+        Vector3 rel = ex.WorkPoint - cab.Origin;
+        float reachGot = new Vector2(rel.X, rel.Z).Length();
+        float heightGot = ex.WorkPoint.Y - terrain.HeightAt(ex.WorkPoint);
+        Dbg.Execute("excavator.aim 7.6 0 5");      // out of reach: the arm stretches as far as it can
+        await Wait(1.5);
+        bool finite = float.IsFinite(ex.WorkPoint.X) && float.IsFinite(ex.WorkPoint.Y) && float.IsFinite(ex.BoomAngle);
+        Dbg.Log($"  arm: aimed 5 m out at {ex.Clearance:0.0} m up, got {reachGot:0.00} m out (incl. 0.3 m offset) at {heightGot:0.00} m; stretched off-target {ex.ArmError:0.00} m");
+        Check(Mathf.Abs(reachGot - new Vector2(0.3f, 5f).Length()) < 0.15f && Mathf.Abs(heightGot - ex.Clearance) < 0.1f, "the arm puts the bucket where it's aimed");
+        Check(finite && ex.ArmError > 0.1f, "out-of-reach aims stretch the arm without breaking it");
+
+        // Hold R2: scoop after scoop, deeper each time, soil conserved.
+        Dbg.Execute("excavator.aim 5 0 0");
+        await Wait(1.5);
+        Vector3 aim = ex.WorkPoint;
+        float g0 = terrain.HeightAt(aim);
+        double s0 = Soil();
+        float stockBefore = build.Stockpile;
+        Dbg.Execute("excavator.hold dig 6");
+        bool sawBucketFull = false;
+        for (int i = 0; i < 70; i++) { await Wait(0.1); sawBucketFull |= ex.Load > ex.BucketCapacity - 0.01f; }
+        float holeDepth = 0f;
+        for (float back = 0f; back <= 1f; back += 0.25f)
+            holeDepth = Mathf.Max(holeDepth, g0 - terrain.HeightAt(aim + new Vector3(0, 0, back)));
+        double s1 = Soil();
+        float dug = ex.Load + build.Stockpile - stockBefore;
+        Dbg.Log($"  dig 6 s: {dug:0.00} m³ (bucket {ex.Load:0.00}, stockpile +{build.Stockpile - stockBefore:0.00}), hole {holeDepth:0.00} m deep, soil change {(s1 - s0) * 1000:0.0} L");
+        Check(dug > 4f && sawBucketFull && build.Stockpile > stockBefore, "holding R2 keeps scooping and overflows into the stockpile");
+        Check(holeDepth > 0.7f, "repeated scoops dig deeper");
+        Check(Math.Abs(s1 - s0) < 0.002 * Math.Max(1.0, dug), "excavator digging conserves soil");
+
+        // Swing 90° and dump: pours the bucket, then keeps going from the stockpile.
+        Dbg.Execute("excavator.aim 5.5 90 0");
+        await Wait(2.0);
+        Vector3 pileAt = ex.WorkPoint;
+        float base0 = terrain.HeightAt(pileAt);
+        s0 = Soil();
+        Dbg.Execute("excavator.hold dump 5");
+        await Wait(6.0);
+        float pile = terrain.HeightAt(pileAt) - base0;
+        s1 = Soil();
+        Dbg.Log($"  dump 5 s: pile {pile:0.00} m, bucket {ex.Load:0.00} m³, dumped {ex.TotalDumped:0.0} m³ total, soil change {(s1 - s0) * 1000:0.0} L, bucket rode at {ex.WorkPoint.Y - terrain.HeightAt(ex.WorkPoint):0.00} m over the pile");
+        Check(pile > 1f && ex.Load < 0.01f, "dumping empties the bucket, then pours from the stockpile");
+        Check(ex.WorkPoint.Y > terrain.HeightAt(ex.WorkPoint) + 0.2f, "the bucket rides up over the growing pile");
+        Check(Math.Abs(s1 - s0) < 0.01, "excavator dumping conserves soil");
+
+        // Level from the ground beside the pile across it: the pile gets cut down to that height.
+        Dbg.Execute("excavator.aim 3.6 90 0");
+        await Wait(1.5);
+        Dbg.Execute("excavator.hold level 6");
+        await Wait(0.3);
+        float levelY = ex.LevelHeight;
+        Dbg.Execute("excavator.aim 5.5 90 0");
+        await Wait(6.0);
+        float pileAfter = terrain.HeightAt(pileAt) - levelY;
+        double s2 = Soil();
+        Dbg.Log($"  level: pile top {pile:0.00} m → {pileAfter:0.00} m above the level height, soil change {(s2 - s1) * 1000:0.0} L");
+        Check(pileAfter < pile * 0.5f, "levelling cuts a pile down to the starting height");
+        Check(Math.Abs(s2 - s1) < 0.01, "levelling conserves soil");
+
+        // Tamp freshly levelled (loose) dirt.
+        float c0 = terrain.Data.SampleLayer(terrain.Data.Compaction, ex.WorkPoint);
+        Dbg.Execute("excavator.hold tamp 2.5");
+        await Wait(3.0);
+        float c1 = terrain.Data.SampleLayer(terrain.Data.Compaction, ex.WorkPoint);
+        Dbg.Log($"  tamp: compaction {c0:0.00} → {c1:0.00}");
+        Check(c1 > c0 + 0.2f, "tamping packs the dirt");
+
+        // Realistic mode: only what fits in the bucket.
+        ex.UseStockpile = false;
+        Dbg.Execute("excavator.aim 5 0 0");
+        await Wait(1.5);
+        ex.Load = 0f;
+        float stockNow = build.Stockpile;
+        Dbg.Execute("excavator.hold dig 5");
+        bool warned = false;
+        for (int i = 0; i < 55; i++) { await Wait(0.1); warned |= build.StockWarning != ""; }
+        Dbg.Log($"  bucket-only mode: load {ex.Load:0.00} / {ex.BucketCapacity:0.0} m³, stockpile change {build.Stockpile - stockNow:0.00}, warned={warned}");
+        Check(ex.Load <= ex.BucketCapacity + 1e-3f && ex.Load > ex.BucketCapacity * 0.9f && Mathf.Abs(build.Stockpile - stockNow) < 1e-3f && warned,
+              "without the stockpile assist the bucket fills up and says so");
+        ex.UseStockpile = true;
+
+        // Climb limit: a 40° wall stops the tracks, a 20° ramp doesn't.
+        foreach (float deg in new[] { 40f, 20f })
+        {
+            var d = terrain.Data;
+            var ga = d.ToGrid(new Vector3(52, 0, -86)); var gb = d.ToGrid(new Vector3(68, 0, -68));
+            int x0 = (int)ga.X, z0 = (int)ga.Y, x1 = (int)gb.X + 1, z1 = (int)gb.Y + 1;
+            terrain.BakeDetail(x0, z0, x1, z1);
+            var save = new float[(x1 - x0 + 1) * (z1 - z0 + 1)];
+            float floor = terrain.HeightAt(new Vector3(60, 0, -66));
+            for (int z = z0; z <= z1; z++)
+            for (int x = x0; x <= x1; x++)
+            {
+                int i = d.Index(x, z);
+                save[(z - z0) * (x1 - x0 + 1) + (x - x0)] = d.Height[i];
+                float wz = d.VertexWorld(x, z).Z;
+                d.Height[i] = floor + Mathf.Clamp(-72f - wz, 0f, 8f) * Mathf.Tan(Mathf.DegToRad(deg));
+            }
+            terrain.MarkDirty(x0 - 1, z0 - 1, x1 + 1, z1 + 1, true);
+            ex.Teleport(new Vector3(60, 0, -64), 0f);
+            Dbg.Execute("excavator.aim 4 180 2");   // arm over the back, out of the way
+            Dbg.Execute("excavator.input 1 0");
+            bool blocked = false;
+            for (int i = 0; i < 40; i++) { await Wait(0.1); blocked |= ex.ClimbBlocked; }
+            Dbg.Execute("excavator.input 0 0");
+            float exZ = ex.GlobalPosition.Z, climb = ex.GlobalPosition.Y - floor;
+            Dbg.Log($"  {deg:0}° slope: excavator at z {exZ:0.0}, {climb:0.00} m up, pitch {ex.PitchDeg:0}°, blocked={blocked}");
+            if (deg > ex.ClimbLimitDeg) Check(blocked && climb < 1f, "tracks won't climb a slope steeper than the climb limit");
+            else Check(!blocked && climb > 1.5f, "tracks climb a moderate slope");
+            for (int zz = z0; zz <= z1; zz++)
+            for (int x = x0; x <= x1; x++)
+                d.Height[d.Index(x, zz)] = save[(zz - z0) * (x1 - x0 + 1) + (x - x0)];
+            terrain.MarkDirty(x0 - 1, z0 - 1, x1 + 1, z1 + 1, true);
+        }
+
+        Dbg.Execute("excavator.player_control");
+        Dbg.Execute("excavator.aim 5 0 0");
+        ex.Load = 0f;
+        ex.UseStockpile = use0;
+        build.Stockpile = stock0; build.InfiniteDirt = inf0;
+        ex.Teleport(new Vector3(9, 0, 12), 0f);
+    }
 
     private void Check(bool ok, string what)
     {
@@ -121,6 +281,7 @@ public partial class SelfTest : Node
             {
                 var build = Game.Build;
                 float stock0 = build.Stockpile; bool inf0 = build.InfiniteDirt;
+                Game.SetBuildTool(BuildTool.Brush);
                 Game.SetMode(GameMode.Build);
                 build.Cursor = terrain.Snap(new Vector3(60, 0, 20));
                 float h0 = terrain.HeightAt(build.Cursor);
@@ -135,9 +296,12 @@ public partial class SelfTest : Node
                 Check(warned, "build mode warns when the stockpile runs out");
                 build.Stockpile = stock0; build.InfiniteDirt = inf0;
                 Game.SetMode(GameMode.Ride);
+                Game.SetBuildTool(BuildTool.Excavator);
                 bike.PlayerControlled = false;
                 bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanFwd = bike.InLeanSide = bike.InRearBrake = 0;
             }
+
+            await ExcavatorTests(terrain);
 
             // Ride over a stamped kicker -> should get airborne
             bike.TeleportTo(new Vector3(40, 0, 20), Basis.Identity);   // facing -Z

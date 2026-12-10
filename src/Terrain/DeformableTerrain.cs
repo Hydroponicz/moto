@@ -360,6 +360,64 @@ public partial class DeformableTerrain : Node3D
         return v;
     }
 
+    /// <summary>
+    /// Excavator bucket cut: lower the ground toward <paramref name="floorY"/> (never below it) at
+    /// up to <paramref name="rate"/> m/s at the centre, taking at most <paramref name="maxVolume"/> m³.
+    /// Leaves loose, grass-free soil. Returns m³ removed.
+    /// </summary>
+    public float Scoop(Vector3 center, float radius, float floorY, float rate, float dt, float maxVolume, float hardness = 0.35f)
+    {
+        if (maxVolume <= 0f || !BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return 0f;
+        BakeDetail(x0, z0, x1, z1);
+        float floor = Mathf.Max(floorY, Data.Bedrock);
+        double want = 0;
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 p = Data.VertexWorld(x, z);
+            float f = Falloff(new Vector2(p.X - center.X, p.Z - center.Z).Length(), radius, hardness);
+            if (f <= 0) continue;
+            want += Mathf.Clamp(Data.Height[Data.Index(x, z)] - floor, 0f, rate * dt * f);
+        }
+        want *= Data.CellArea;
+        if (want <= 1e-9) return 0f;
+        float scale = (float)Math.Min(1.0, maxVolume / want);
+        double removed = 0;
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 p = Data.VertexWorld(x, z);
+            float f = Falloff(new Vector2(p.X - center.X, p.Z - center.Z).Length(), radius, hardness);
+            if (f <= 0) continue;
+            int i = Data.Index(x, z);
+            float cut = Mathf.Clamp(Data.Height[i] - floor, 0f, rate * dt * f) * scale;
+            if (cut <= 0f) continue;
+            Data.Height[i] -= cut;
+            removed += cut;
+            Loosen(i);
+        }
+        Touch(x0, z0, x1, z1);
+        float v = (float)(removed * Data.CellArea);
+        SessionDug += v;
+        return v;
+    }
+
+    /// <summary>
+    /// Area (m²) a brush of this radius and hardness covers at full strength: a rate of
+    /// <c>m³/s ÷ BrushArea</c> m/s moves about that many m³/s on flat ground.
+    /// </summary>
+    public static float BrushArea(float radius, float hardness = 0.35f)
+    {
+        const int n = 64;
+        double a = 0;
+        for (int k = 0; k < n; k++)
+        {
+            float r = (k + 0.5f) / n * radius;
+            a += Falloff(r, radius, hardness) * Mathf.Tau * r * (radius / n);
+        }
+        return (float)a;
+    }
+
     /// <summary>Add soil, limited by <paramref name="available"/> m³. Returns m³ used.</summary>
     public float Dump(Vector3 center, float radius, float rate, float dt, float available, float hardness = 0.35f)
     {
@@ -459,10 +517,28 @@ public partial class DeformableTerrain : Node3D
         MarkDirty(x0, z0, x1, z1, true);
     }
 
-    /// <summary>Tamp the soil: raises compaction and settles it slightly (loses a little volume to compression).</summary>
-    public void Pack(Vector3 center, float radius, float strength, float dt)
+    /// <summary>
+    /// Tamp the soil: raises compaction and settles it slightly (loses a little volume to compression).
+    /// With <paramref name="settle"/> off only the compaction changes (excavator tracks rolling over).
+    /// </summary>
+    public void Pack(Vector3 center, float radius, float strength, float dt, bool settle = true)
     {
         if (!BrushRange(center, radius, out int x0, out int z0, out int x1, out int z1)) return;
+        if (!settle)
+        {
+            for (int z = z0; z <= z1; z++)
+            for (int x = x0; x <= x1; x++)
+            {
+                Vector3 p = Data.VertexWorld(x, z);
+                float f = Falloff(new Vector2(p.X - center.X, p.Z - center.Z).Length(), radius, 0.4f);
+                if (f <= 0) continue;
+                int i = Data.Index(x, z);
+                float add = strength * dt * f * (1f - Data.Compaction[i] / 255f);
+                Data.Compaction[i] = (byte)Mathf.Clamp(Data.Compaction[i] + StochasticRound(add * 255f), 0, 255);
+            }
+            MarkDirty(x0, z0, x1, z1, false, lazy: true);
+            return;
+        }
         BakeDetail(x0, z0, x1, z1);
         for (int z = z0; z <= z1; z++)
         for (int x = x0; x <= x1; x++)

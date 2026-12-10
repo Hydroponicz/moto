@@ -10,7 +10,9 @@ public partial class GameHud : CanvasLayer
 {
     public DirtBike Bike;
     public TerraformTool Build;
+    public Excavator Excavator;
     public System.Func<bool> IsBuildMode;
+    public System.Func<bool> IsExcavator;
 
     private Label _mode, _main, _hint, _center, _paused;
     private ProgressBar _rpm;
@@ -82,7 +84,29 @@ public partial class GameHud : CanvasLayer
 
         bool pad = GameInput.UsingGamepad;
         bool build = IsBuildMode?.Invoke() ?? false;
-        if (build && Build != null)
+        if (build && Excavator != null && (IsExcavator?.Invoke() ?? false))
+        {
+            var ex = Excavator;
+            _mode.Text = "EXCAVATOR";
+            string stock = Build.InfiniteDirt ? "∞" : $"{Build.Stockpile:0}/{Build.StockpileCapacity:0} m³";
+            string op = ex.CurrentOp switch
+            {
+                ExcavatorOp.None => "",
+                ExcavatorOp.Dig => "   ·   DIG",
+                ExcavatorOp.Dump => "   ·   DUMP",
+                ExcavatorOp.Level => $"   ·   LEVEL to {ex.LevelHeight:0.0} m",
+                _ => $"   ·   {ex.CurrentOp.ToString().ToUpper()}",
+            };
+            _main.Text = $"Bucket {ex.Load:0.0}/{ex.BucketCapacity:0.0} m³" + (ex.UseStockpile ? $"   ·   Stockpile {stock}" : "") + $"   ·   Ø {ex.Spread * 2:0.0} m" + op
+                         + (ex.ClimbBlocked ? "   ·   TOO STEEP" : "");
+            if (Build.StockWarning != "") Flash(Build.StockWarning, 0.3);
+            _rpm.Visible = true;
+            _rpm.Value = ex.BucketCapacity > 0 ? ex.Load / ex.BucketCapacity : 0;
+            _hint.Text = pad
+                ? "L-stick drive · R-stick swing / reach · R2 dig · L2 dump · R1/L1 raise/lower · ✕ level · ○ tamp · □ smooth · D-pad ←→ size ↑↓ zoom · L3 brush tools · △ ride"
+                : "WASD drive · J/L swing · I/K reach · LMB dig · RMB dump · R/F raise/lower · 2 level · 3 tamp · 1 smooth · [ ] size · Z/X zoom · B brush tools · Tab ride";
+        }
+        else if (build && Build != null)
         {
             _mode.Text = "BUILD";
             string stock = Build.InfiniteDirt ? "∞" : $"{Build.Stockpile:0.0}/{Build.StockpileCapacity:0} m³";
@@ -90,8 +114,8 @@ public partial class GameHud : CanvasLayer
             if (Build.StockWarning != "") Flash(Build.StockWarning, 0.3);
             _rpm.Visible = false;
             _hint.Text = pad
-                ? "L-stick move · R-stick orbit · L1/R1 zoom · R2 dig (+dirt) · L2 dump (−dirt) · □ smooth · ✕ flatten · ○ pack · D-pad size/power · △ ride · touchpad debug"
-                : "Mouse aim · WASD move · MMB/QE orbit · wheel zoom · LMB dig (+dirt) · RMB dump (−dirt) · 1 smooth · 2 flatten · 3 pack · [ ] size · -/= power · Tab ride · ` debug";
+                ? "L-stick move · R-stick orbit · L1/R1 zoom · R2 dig (+dirt) · L2 dump (−dirt) · □ smooth · ✕ flatten · ○ pack · D-pad size/power · L3 excavator · △ ride"
+                : "Mouse aim · WASD move · MMB/QE orbit · wheel zoom · LMB dig (+dirt) · RMB dump (−dirt) · 1 smooth · 2 flatten · 3 pack · [ ] size · -/= power · B excavator · Tab ride";
         }
         else if (Bike != null)
         {
