@@ -22,9 +22,20 @@ Each step ships with its own debug commands, trainer entries, watches and, where
 - [x] Debug: `excavator.*` cvars, hold/aim/input/fill/empty/teleport commands, watches, debug draw, self-test checks
 - [ ] Your feel-tuning pass on the PS5 pad (`cvars.diff excavator.`)
 - [ ] Optional ISO / per-joint control scheme for players who want the real thing
-- [ ] Dozer blade for pushing berms; track marks; engine sound
+- [x] Track marks: grouser imprints, side berms and worn grass, depth from the soil
+- [x] Engine sounds (CC0, Freesound) pitched by load; bike engine pitched by rpm
 - [ ] Fuel and wear hooks for the economy later
 - [ ] Real model
+
+## 2b. The bulldozer and land clearing (first pass: the dozer)
+- [x] Bulldozer you get into (△ cycles bike → excavator → bulldozer, hold △ for the bike); shared `TrackedMachine` base
+- [x] Blade through `DeformableTerrain.Blade`: cut to a floor (R2), carry and spill a heap, spread (L2), tilt, grade lock; heap slows the dozer
+- [x] Debug: `dozer.*` cvars, hold/input/grade/blade_reset commands, `dozer.blade` watch, debug draw, self-test checks (track marks, pushing, cut floor, grade lock, soil conserved)
+- [ ] Your feel-tuning pass on the PS5 pad (`cvars.diff dozer.`)
+- [ ] Trees and stumps on the plot: fell trees, pull or rip out stumps, push debris into piles (the MudRunner × Road Craft clearing loop)
+- [ ] Ripper for hard-packed ground and stumps
+- [ ] Recut the engine loops from the original Freesound files before release
+- [ ] Real models
 
 ## 3. Track definition
 - Riders need a route. Lay a centre-line spline with checkpoints on top of the shaped terrain

@@ -63,6 +63,11 @@ public partial class GameInput : Node
     public const string ExLower = "ex_lower";
     public const string ExZoomIn = "ex_zoom_in";
     public const string ExZoomOut = "ex_zoom_out";
+    // ---- bulldozer (drive and zoom reuse the excavator actions; R2/L2/✕/○ reuse the build tool actions)
+    public const string DozerBladeUp = "dozer_blade_up";
+    public const string DozerBladeDown = "dozer_blade_down";
+    public const string DozerTiltLeft = "dozer_tilt_left";
+    public const string DozerTiltRight = "dozer_tilt_right";
     // ---- global
     public const string ModeToggle = "mode_toggle";
     public const string Pause = "pause";
@@ -207,6 +212,12 @@ public partial class GameInput : Node
         Bind(ExLower, 0.5f, Btn(JoyButton.LeftShoulder), Key(Godot.Key.F));
         Bind(ExZoomIn, 0.5f, Btn(JoyButton.DpadUp), Mouse(MouseButton.WheelUp), Key(Godot.Key.Z));
         Bind(ExZoomOut, 0.5f, Btn(JoyButton.DpadDown), Mouse(MouseButton.WheelDown), Key(Godot.Key.X));
+
+        // Bulldozer: right stick raises / lowers the blade, L1/R1 tilt it.
+        Bind(DozerBladeUp, stick, Axis(JoyAxis.RightY, -1), Key(Godot.Key.I));
+        Bind(DozerBladeDown, stick, Axis(JoyAxis.RightY, 1), Key(Godot.Key.K));
+        Bind(DozerTiltLeft, 0.5f, Btn(JoyButton.LeftShoulder), Key(Godot.Key.J));
+        Bind(DozerTiltRight, 0.5f, Btn(JoyButton.RightShoulder), Key(Godot.Key.L));
 
         // Global
         Bind(ModeToggle, 0.5f, Btn(JoyButton.Y), Key(Godot.Key.Tab));

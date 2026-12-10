@@ -23,8 +23,11 @@ public partial class SelfTest : Node
     public override void _Ready()
     {
         Dbg.Action("selftest.run", "Run self test", () => _ = Run(false), "Drives the bike and edits terrain automatically, then reports.", this);
+        Dbg.Action("selftest.machines", "Run machine tests only", () => _ = RunMachines(false), "Excavator, bulldozer, track marks and getting in and out.", this);
         if (Array.IndexOf(OS.GetCmdlineUserArgs(), "--selftest") >= 0)
             _ = Run(true);
+        else if (Array.IndexOf(OS.GetCmdlineUserArgs(), "--selftest-machines") >= 0)
+            _ = RunMachines(true);
     }
 
     public override void _ExitTree() => Dbg.RemoveOwner(this);
@@ -187,7 +190,199 @@ public partial class SelfTest : Node
         ex.Load = 0f;
         ex.UseStockpile = use0;
         build.Stockpile = stock0; build.InfiniteDirt = inf0;
-        ex.Teleport(new Vector3(9, 0, 12), 0f);
+        ex.Teleport(Main.ExcavatorHome, 0f);
+    }
+
+    /// <summary>Track marks, pushing a pile, an R2 cut and grade lock, in a flat loose yard that's restored afterwards.</summary>
+    private async Task DozerTests(DeformableTerrain terrain)
+    {
+        var dz = Game.Dozer;
+        var build = Game.Build;
+        var d = terrain.Data;
+        float stock0 = build.Stockpile; bool inf0 = build.InfiniteDirt;
+        build.InfiniteDirt = false;
+        build.Stockpile = 100f;
+
+        // Flat, freshly worked (loose, bare, dry) yard.
+        var ga = d.ToGrid(new Vector3(74, 0, -64)); var gb = d.ToGrid(new Vector3(120, 0, 8));
+        int x0 = (int)ga.X, z0 = (int)ga.Y, x1 = (int)gb.X + 1, z1 = (int)gb.Y + 1, w = x1 - x0 + 1;
+        terrain.BakeDetail(x0, z0, x1, z1);
+        int n = w * (z1 - z0 + 1);
+        var sh = new float[n]; var sc = new byte[n]; var sg = new byte[n]; var sm = new byte[n];
+        float yard = terrain.HeightAt(new Vector3(97, 0, -28));
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            int i = d.Index(x, z), k = (z - z0) * w + (x - x0);
+            sh[k] = d.Height[i]; sc[k] = d.Compaction[i]; sg[k] = d.Grass[i]; sm[k] = d.Moisture[i];
+            d.Height[i] = yard; d.Compaction[i] = terrain.FreshCompaction; d.Grass[i] = 0; d.Moisture[i] = 0;
+        }
+        terrain.MarkDirty(x0 - 1, z0 - 1, x1 + 1, z1 + 1, true);
+        double Soil() => d.TotalVolume() + build.Stockpile;
+        void Pile(Vector3 at, float m3, float radius)
+        {
+            for (float used = 0f; used < m3 - 1e-3f;)
+            {
+                float u = terrain.Dump(at, radius, 2f, 0.1f, m3 - used);
+                if (u <= 0f) break;
+                build.AddStock(-u);
+                used += u;
+            }
+        }
+
+        // 1. Track marks: drive 8 m over loose dirt with the blade up.
+        dz.BladeHeight = 1.2f; dz.TiltDeg = 0f; dz.GradeLock = false;
+        dz.Teleport(new Vector3(82, 0, 0), 0f);
+        await Wait(1.5);
+        double v0 = d.TotalVolume();
+        int presses0 = dz.TrackPresses;
+        Dbg.Execute("dozer.input 1 0");
+        await Wait(3.5);
+        Dbg.Execute("dozer.input 0 0");
+        await Wait(1.0);
+        double v1 = d.TotalVolume();
+        float deepest = 0f, shallowest = 1f, berm = 0f;
+        for (float z = -2f; z >= -7f; z -= 0.05f)
+        {
+            float depth = yard - terrain.HeightAt(new Vector3(81f, 0, z));        // left track centre
+            deepest = Mathf.Max(deepest, depth);
+            shallowest = Mathf.Min(shallowest, depth);
+            berm = Mathf.Max(berm, terrain.HeightAt(new Vector3(81f - 0.3f - 0.12f, 0, z)) - yard);
+        }
+        Dbg.Log($"  dozer tracks: {dz.TrackPresses - presses0} presses, mark {shallowest * 100:0.0}–{deepest * 100:0.0} cm deep (grousers), berm {berm * 100:0.0} cm, soil change {(v1 - v0) * 1000:0.000} L");
+        Check(deepest > 0.03f && deepest < 0.15f, "machine tracks press marks into loose dirt");
+        Check(deepest - shallowest > 0.008f, "grouser bars show in the track marks");
+        Check(berm > 0.004f, "soil squeezed out by the tracks piles up beside them");
+        Check(Math.Abs(v1 - v0) < 0.002, "track marks conserve soil");
+
+        // 2. Push an 8 m³ pile with the blade on the ground.
+        dz.ResetBlade();
+        dz.Teleport(new Vector3(102, 0, 0), 0f);
+        Vector3 pileAt = new(102, 0, -8);
+        Pile(pileAt, 8f, 2f);
+        await Wait(1.5);
+        float pileTop = terrain.HeightAt(pileAt) - yard;
+        float Centroid()
+        {
+            double m = 0, mz = 0;
+            for (float z = -2f; z >= -40f; z -= 0.5f)
+            for (float x = 98f; x <= 106f; x += 0.5f)
+            {
+                float h = Mathf.Max(0f, terrain.HeightAt(new Vector3(x, 0, z)) - yard - 0.02f);
+                m += h; mz += h * -z;
+            }
+            return m > 0 ? (float)(mz / m) : 0f;
+        }
+        float c0 = Centroid();
+        double s0 = Soil();
+        Dbg.Execute("dozer.input 1 0");
+        float minSpeed = 99f, maxHeap = 0f;
+        for (int i = 0; i < 70; i++)
+        {
+            await Wait(0.1);
+            maxHeap = Mathf.Max(maxHeap, dz.Heap);
+            if (i > 15 && dz.Heap > 2f) minSpeed = Mathf.Min(minSpeed, dz.SpeedMs);
+        }
+        Dbg.Execute("dozer.input -1 0");
+        await Wait(1.0);
+        Dbg.Execute("dozer.input 0 0");
+        await Wait(1.0);
+        float c1 = Centroid();
+        double s1 = Soil();
+        Dbg.Log($"  dozer push: pile {pileTop:0.00} m high moved from {c0:0.0} to {c1:0.0} m, heap up to {maxHeap:0.0} m³, slowest {minSpeed * 3.6f:0.0} km/h, {dz.TotalMoved:0.0} m³ moved, soil change {(s1 - s0) * 1000:0.0} L");
+        Check(c1 - c0 > 3f && terrain.HeightAt(pileAt) - yard < pileTop * 0.5f, "the blade pushes a pile along");
+        Check(maxHeap > 2f && minSpeed < 0.8f * dz.DriveSpeed, "a loaded blade slows the dozer down");
+        Check(Math.Abs(s1 - s0) < 0.01, "pushing conserves soil");
+
+        // 3. Hold R2: a flat floor CutDepth below where it started.
+        dz.ResetBlade();
+        dz.Teleport(new Vector3(113, 0, 0), 0f);
+        await Wait(1.0);
+        s0 = Soil();
+        Dbg.Execute("dozer.hold cut 7");
+        Dbg.Execute("dozer.input 0.6 0");
+        await Wait(6.5);
+        Dbg.Execute("dozer.input 0 0");
+        await Wait(1.0);
+        float edgeZ = dz.EdgePoint.Z + 1.0f;
+        float floorWant = yard - dz.CutDepth, sum = 0f, worst = 0f; int cnt = 0;
+        for (float z = -4.5f; z >= edgeZ; z -= 0.5f)
+        {
+            float h = d.SampleHeight(113f, z);
+            sum += h; cnt++;
+            worst = Mathf.Max(worst, Mathf.Abs(h - floorWant));
+        }
+        float mean = cnt > 0 ? sum / cnt : yard;
+        s1 = Soil();
+        Dbg.Log($"  dozer cut: floor {(yard - mean) * 100:0} cm down over {cnt * 0.5f:0.0} m (want {dz.CutDepth * 100:0}), worst {worst * 100:0.0} cm off, soil change {(s1 - s0) * 1000:0.0} L");
+        Check(cnt >= 3 && Mathf.Abs(mean - floorWant) < 0.06f && worst < 0.12f, "R2 cuts a flat floor at the cut depth");
+        Check(Math.Abs(s1 - s0) < 0.01, "cutting conserves soil");
+
+        // 4. Grade lock across a mound: shaved off flat at the locked height.
+        dz.ResetBlade();
+        dz.Teleport(new Vector3(92, 0, -10), 0f);
+        Pile(new Vector3(92, 0, -22), 4f, 1.8f);
+        await Wait(1.5);
+        float mound = terrain.HeightAt(new Vector3(92, 0, -22)) - yard;
+        Dbg.Execute($"dozer.grade {yard.ToString(System.Globalization.CultureInfo.InvariantCulture)}");
+        Dbg.Execute("dozer.input 1 0");
+        await Wait(7.0);
+        Dbg.Execute("dozer.input 0 0");
+        await Wait(0.5);
+        float worstGrade = 0f;
+        for (float z = -19f; z >= -25f; z -= 0.5f)
+            worstGrade = Mathf.Max(worstGrade, Mathf.Abs(d.SampleHeight(92f, z) - yard));
+        Dbg.Log($"  dozer grade lock: {mound:0.00} m mound → worst {worstGrade * 100:0.0} cm off grade, blade at z {dz.EdgePoint.Z:0.0}");
+        Check(mound > 0.4f && worstGrade < 0.08f && dz.EdgePoint.Z < -27f, "grade lock shaves a mound off flat");
+
+        // Put the yard back.
+        Dbg.Execute("dozer.player_control");
+        dz.ResetBlade();
+        terrain.BakeDetail(x0, z0, x1, z1);
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            int i = d.Index(x, z), k = (z - z0) * w + (x - x0);
+            d.Height[i] = sh[k]; d.Compaction[i] = sc[k]; d.Grass[i] = sg[k]; d.Moisture[i] = sm[k];
+        }
+        terrain.MarkDirty(x0 - 1, z0 - 1, x1 + 1, z1 + 1, true);
+        build.Stockpile = stock0; build.InfiniteDirt = inf0;
+        dz.Teleport(Main.DozerHome, 0f);
+    }
+
+    /// <summary>Getting in and out: △ cycling, machines coming over, cameras and engines.</summary>
+    private async Task SeatTests()
+    {
+        var bike = Game.Bike;
+        var ex = Game.Excavator; var dz = Game.Dozer;
+        // Out of the way: a parked bike settles little ruts, which other tests' spots shouldn't have.
+        bike.TeleportTo(new Vector3(-80, 0, -80), Basis.Identity);
+        await Wait(0.5);
+        ex.Teleport(Main.ExcavatorHome, 0f);
+        dz.Teleport(new Vector3(100, 0, -100), 0f);       // far away
+        Game.SetSeat(Seat.Excavator);
+        await Wait(0.2);
+        bool exOk = ex.Active && !dz.Active && Game.ExcavatorCam.Current && ex.GlobalPosition.DistanceTo(bike.GlobalPosition) < 12f;
+        Game.SetSeat(Seat.Dozer);
+        await Wait(0.2);    // a teleported body reports its new position from the next physics tick
+        float dzDist = dz.GlobalPosition.DistanceTo(bike.GlobalPosition);
+        await Wait(1.3);
+        float level = dz.EngineAudio.Level, exLevel = ex.EngineAudio.Level;
+        bool dzOk = dz.Active && !ex.Active && Game.DozerCam.Current && dzDist < 14f;
+        Dbg.Log($"  seats: excavator called over={exOk}, dozer {dzDist:0.0} m from the bike, dozer engine {level:0.00}, excavator engine {exLevel:0.00}, sounds loaded {ex.EngineAudio.HasSound}/{dz.EngineAudio.HasSound}");
+        Check(exOk && dzOk, "getting into a far-off machine brings it over, with its camera");
+        Check(ex.EngineAudio.HasSound && dz.EngineAudio.HasSound && level > 0.9f && exLevel < 0.5f, "only the machine you're in has its engine running");
+        Game.SetSeat(Seat.Brush);
+        bool brushOk = Game.Build.Active && !dz.Active;
+        Game.SetSeat(Game.LastMachine);
+        brushOk &= dz.Active && Game.LastMachine == Seat.Dozer;
+        Check(brushOk, "L3 brush tools and back to the same machine");
+        Game.SetSeat(Seat.Bike);
+        Check(!ex.Active && !dz.Active && Game.ChaseCam.Current && bike.PlayerControlled, "back on the bike");
+        bike.PlayerControlled = false;
+        bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanFwd = bike.InLeanSide = bike.InRearBrake = 0;
+        ex.Teleport(Main.ExcavatorHome, 0f);
+        dz.Teleport(Main.DozerHome, 0f);
     }
 
     private void Check(bool ok, string what)
@@ -198,6 +393,32 @@ public partial class SelfTest : Node
 
     private static void Trace(DirtBike b) =>
         Dbg.Log($"    t: v={b.SpeedMs * 3.6f:0.0} lean={b.LeanDeg:0.0}/{b.TargetLeanDeg:0.0} steer={Mathf.RadToDeg(b.SteerAngle):0.0} yaw={Mathf.RadToDeg(b.GlobalRotation.Y):0} G{b.Gear} rpm={b.Rpm:0} F[{b.Front.Grounded} {b.Front.Load:0} fy={b.Front.Fy:0}] R[{b.Rear.Grounded} {b.Rear.Load:0} fx={b.Rear.Fx:0} fy={b.Rear.Fy:0} sr={b.Rear.SlipRatio:0.00}]");
+
+    /// <summary>Just the machine checks (quicker while working on them): --selftest-machines.</summary>
+    private async Task RunMachines(bool quitAfter)
+    {
+        if (_running) return;
+        _running = true;
+        _failures.Clear();
+        Dbg.Log("=== MACHINE TESTS ===");
+        try
+        {
+            Game.Bike.PlayerControlled = false;
+            var only = System.Linq.Enumerable.FirstOrDefault(OS.GetCmdlineUserArgs(), a => a.StartsWith("--only="))?[7..];
+            if (only is null or "excavator") await ExcavatorTests(Game.Terrain);
+            if (only is null or "dozer") await DozerTests(Game.Terrain);
+            if (only is null or "seats") await SeatTests();
+        }
+        catch (Exception e)
+        {
+            Dbg.Error($"machine tests crashed: {e}");
+            _failures.Add("exception");
+        }
+        Game.Bike.PlayerControlled = true;
+        Dbg.Log(_failures.Count == 0 ? "=== MACHINE TESTS PASSED ===" : $"=== MACHINE TESTS FAILED ({_failures.Count}) ===\n  " + string.Join("\n  ", _failures));
+        _running = false;
+        if (quitAfter) GetTree().Quit(_failures.Count == 0 ? 0 : 1);
+    }
 
     private async Task Run(bool quitAfter)
     {
@@ -222,6 +443,8 @@ public partial class SelfTest : Node
             Check(!bike.Crashed, "bike not crashed at rest");
             Check(bike.Front.Compression > 0.02f && bike.Rear.Compression < bike.T.Travel, "suspension sag within travel");
             Check(Mathf.Abs(bike.LeanDeg) < 5f, "bike stays upright when stopped");
+            var bikeSound = bike.GetNode<Moto.Audio.BikeEngineSound>("EngineSound");
+            float idlePitch = bikeSound.Pitch, idleBlend = bikeSound.Blend;
 
             // Straight-line acceleration
             Vector3 start = bike.GlobalPosition;
@@ -230,6 +453,9 @@ public partial class SelfTest : Node
             float speed4 = bike.SpeedMs;
             Dbg.Log($"  after 4s: {speed4 * 3.6f:0.0} km/h, rear load {bike.Rear.Load:0} N, front {bike.Front.Load:0} N");
             Check(speed4 > 10.5f, "accelerates (>38 km/h in 4 s on grass)");
+            Dbg.Log($"  bike engine sound: idle pitch {idlePitch:0.00} blend {idleBlend:0.00} → {bikeSound.Pitch:0.00} / {bikeSound.HighPitch:0.00} blend {bikeSound.Blend:0.00} at {bike.Rpm:0} rpm, level {bikeSound.Level:0.00}");
+            Check(bikeSound.HasSound && bikeSound.Level > 0.9f, "the bike's engine loops load and play while riding");
+            Check(bikeSound.Pitch > idlePitch * 1.5f && bikeSound.Blend > idleBlend + 0.5f, "the bike's engine pitch and rev layer follow the rpm");
             await Wait(3.0);
             float speed = bike.SpeedMs;
             float dist = (bike.GlobalPosition - start).Length();
@@ -281,8 +507,7 @@ public partial class SelfTest : Node
             {
                 var build = Game.Build;
                 float stock0 = build.Stockpile; bool inf0 = build.InfiniteDirt;
-                Game.SetBuildTool(BuildTool.Brush);
-                Game.SetMode(GameMode.Build);
+                Game.SetSeat(Seat.Brush);
                 build.Cursor = terrain.Snap(new Vector3(60, 0, 20));
                 float h0 = terrain.HeightAt(build.Cursor);
                 build.InfiniteDirt = false;
@@ -295,13 +520,14 @@ public partial class SelfTest : Node
                 Check(pile > 1.5f && build.Stockpile < 0.01f, "held dump piles up the stockpile");
                 Check(warned, "build mode warns when the stockpile runs out");
                 build.Stockpile = stock0; build.InfiniteDirt = inf0;
-                Game.SetMode(GameMode.Ride);
-                Game.SetBuildTool(BuildTool.Excavator);
+                Game.SetSeat(Seat.Bike);
                 bike.PlayerControlled = false;
                 bike.InThrottle = bike.InBrake = bike.InSteer = bike.InLeanFwd = bike.InLeanSide = bike.InRearBrake = 0;
             }
 
             await ExcavatorTests(terrain);
+            await DozerTests(terrain);
+            await SeatTests();
 
             // Ride over a stamped kicker -> should get airborne
             bike.TeleportTo(new Vector3(40, 0, 20), Basis.Identity);   // facing -Z

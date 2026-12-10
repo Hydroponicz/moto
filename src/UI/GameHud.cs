@@ -11,8 +11,8 @@ public partial class GameHud : CanvasLayer
     public DirtBike Bike;
     public TerraformTool Build;
     public Excavator Excavator;
-    public System.Func<bool> IsBuildMode;
-    public System.Func<bool> IsExcavator;
+    public Bulldozer Dozer;
+    public System.Func<Seat> CurrentSeat;
 
     private Label _mode, _main, _hint, _center, _paused;
     private ProgressBar _rpm;
@@ -83,8 +83,8 @@ public partial class GameHud : CanvasLayer
         _center.Visible = _centerTimer > 0;
 
         bool pad = GameInput.UsingGamepad;
-        bool build = IsBuildMode?.Invoke() ?? false;
-        if (build && Excavator != null && (IsExcavator?.Invoke() ?? false))
+        Seat seat = CurrentSeat?.Invoke() ?? Seat.Bike;
+        if (seat == Seat.Excavator && Excavator != null)
         {
             var ex = Excavator;
             _mode.Text = "EXCAVATOR";
@@ -103,10 +103,32 @@ public partial class GameHud : CanvasLayer
             _rpm.Visible = true;
             _rpm.Value = ex.BucketCapacity > 0 ? ex.Load / ex.BucketCapacity : 0;
             _hint.Text = pad
-                ? "L-stick drive · R-stick swing / reach · R2 dig · L2 dump · R1/L1 raise/lower · ✕ level · ○ tamp · □ smooth · D-pad ←→ size ↑↓ zoom · L3 brush tools · △ ride"
-                : "WASD drive · J/L swing · I/K reach · LMB dig · RMB dump · R/F raise/lower · 2 level · 3 tamp · 1 smooth · [ ] size · Z/X zoom · B brush tools · Tab ride";
+                ? "L-stick drive · R-stick swing / reach · R2 dig · L2 dump · R1/L1 raise/lower · ✕ level · ○ tamp · □ smooth · D-pad ←→ size ↑↓ zoom · L3 brush tools · △ bulldozer (hold: bike)"
+                : "WASD drive · J/L swing · I/K reach · LMB dig · RMB dump · R/F raise/lower · 2 level · 3 tamp · 1 smooth · [ ] size · Z/X zoom · B brush tools · Tab bulldozer (hold: bike)";
         }
-        else if (build && Build != null)
+        else if (seat == Seat.Dozer && Dozer != null)
+        {
+            var dz = Dozer;
+            _mode.Text = "BULLDOZER";
+            string op = dz.CurrentOp switch
+            {
+                DozerOp.Cut => $"   ·   CUT {dz.CutDepth * 100f:0} cm",
+                DozerOp.Spread => "   ·   SPREAD",
+                DozerOp.GradeLock => $"   ·   GRADE LOCK {dz.GradeY:0.00} m",
+                _ => "",
+            };
+            float edge = dz.EdgeAboveGround * 100f;
+            string blade = edge > 150f ? "raised" : edge < -2f ? $"{-edge:0} cm deep" : edge > 2f ? $"{edge:0} cm up" : "on the ground";
+            _main.Text = $"Blade {blade}" + (Mathf.Abs(dz.TiltDeg) > 0.5f ? $"   ·   tilt {dz.TiltDeg:+0;-0}°" : "") + $"   ·   pushing {dz.Heap:0.0} m³" + op
+                         + (dz.ClimbBlocked ? "   ·   TOO STEEP" : "");
+            if (Build.StockWarning != "") Flash(Build.StockWarning, 0.3);
+            _rpm.Visible = true;
+            _rpm.Value = dz.BladeCapacity > 0 ? Mathf.Clamp(dz.Heap / dz.BladeCapacity, 0f, 1f) : 0;
+            _hint.Text = pad
+                ? "L-stick drive · R-stick blade ↑↓ · R2 cut · L2 spread · L1/R1 tilt · ✕ grade lock · ○ blade reset · D-pad ↑↓ zoom · L3 brush tools · △ bike"
+                : "WASD drive · I/K blade · LMB cut · RMB spread · J/L tilt · 2 grade lock · 3 blade reset · Z/X zoom · B brush tools · Tab bike";
+        }
+        else if (seat == Seat.Brush && Build != null)
         {
             _mode.Text = "BUILD";
             string stock = Build.InfiniteDirt ? "∞" : $"{Build.Stockpile:0.0}/{Build.StockpileCapacity:0} m³";
@@ -114,8 +136,8 @@ public partial class GameHud : CanvasLayer
             if (Build.StockWarning != "") Flash(Build.StockWarning, 0.3);
             _rpm.Visible = false;
             _hint.Text = pad
-                ? "L-stick move · R-stick orbit · L1/R1 zoom · R2 dig (+dirt) · L2 dump (−dirt) · □ smooth · ✕ flatten · ○ pack · D-pad size/power · L3 excavator · △ ride"
-                : "Mouse aim · WASD move · MMB/QE orbit · wheel zoom · LMB dig (+dirt) · RMB dump (−dirt) · 1 smooth · 2 flatten · 3 pack · [ ] size · -/= power · B excavator · Tab ride";
+                ? "L-stick move · R-stick orbit · L1/R1 zoom · R2 dig (+dirt) · L2 dump (−dirt) · □ smooth · ✕ flatten · ○ pack · D-pad size/power · L3 back to the machine · △ bike"
+                : "Mouse aim · WASD move · MMB/QE orbit · wheel zoom · LMB dig (+dirt) · RMB dump (−dirt) · 1 smooth · 2 flatten · 3 pack · [ ] size · -/= power · B back to the machine · Tab bike";
         }
         else if (Bike != null)
         {
@@ -124,8 +146,8 @@ public partial class GameHud : CanvasLayer
             _rpm.Visible = true;
             _rpm.Value = Bike.Rpm / Bike.T.Redline;
             _hint.Text = pad
-                ? "R2 throttle · L2 brake · ○ rear brake · L-stick steer/lean · R-stick look · R3 camera · Create reset · △ build · touchpad debug"
-                : "W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Tab build · ` debug";
+                ? "R2 throttle · L2 brake · ○ rear brake · L-stick steer/lean · R-stick look · R3 camera · Create reset · △ excavator · touchpad debug"
+                : "W throttle · S brake · Space rear brake · A/D steer · I/K lean · C camera · R reset · Tab excavator · ` debug";
         }
     }
 }

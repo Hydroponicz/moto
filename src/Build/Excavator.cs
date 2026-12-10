@@ -1,5 +1,6 @@
 using System;
 using Godot;
+using Moto.Audio;
 using Moto.Core;
 using Moto.DebugTools;
 using Moto.Terrain;
@@ -27,20 +28,14 @@ public enum ScoopPhase { Idle, Plunge, Drag, Lift }
 /// change goes through <see cref="DeformableTerrain"/> and the m³ it moves, so soil is never
 /// created or lost.
 ///
-/// Moved in _PhysicsProcess as a kinematic body (the bike bumps into it); visuals are interpolated.
+/// Driving, the ground fit, track marks and the engine live in <see cref="TrackedMachine"/>.
 /// </summary>
-public partial class Excavator : AnimatableBody3D
+public partial class Excavator : TrackedMachine
 {
-    public DeformableTerrain Terrain;
-    public TerraformTool Store;
-    /// <summary>The player is driving it (build mode, excavator tool).</summary>
-    public bool Active;
+    public override string Prefix => "excavator";
+    public override string DisplayName => "Excavator";
 
     // ---- tuning (cvars)
-    public float DriveSpeed = 4f;          // m/s, top track speed
-    public float DriveAccel = 5f;          // m/s²
-    public float TurnRateDeg = 60f;        // deg/s on the spot
-    public float ClimbLimitDeg = 32f;      // steepest slope the tracks will climb
     public float SwingRateDeg = 90f;       // deg/s cab swing at full stick
     public float SwingResponse = 5f;       // 1/s, how quickly the swing follows the stick (weight)
     public float ReachSpeed = 3.5f;        // m/s bucket out/in at full stick
@@ -60,11 +55,12 @@ public partial class Excavator : AnimatableBody3D
     public float TampPeriod = 0.45f;       // s per tamp
     public float SmoothRate = 5f;
     public float WaterRate = 0.8f;
-    public float TrackPack = 1f;           // how hard the tracks pack the ground they roll over
-    public bool DebugDrawOn;
 
     // ---- geometry (m). Body origin is on the ground at the centre of the tracks; -Z forward.
-    private const float TrackHalfGauge = 1.2f, TrackHalfLength = 1.7f, TrackHalfWidth = 0.31f, TrackHeight = 0.75f;
+    protected override float TrackHalfGauge => 1.2f;
+    protected override float TrackHalfLength => 1.7f;
+    protected override float TrackHalfWidth => 0.31f;
+    private const float TrackHeight = 0.75f;
     private const float TurntableY = 1.0f;                     // cab origin above the body origin
     private const float ArmX = 0.3f;                           // arm plane offset (cab sits left of the boom)
     private const float PivotY = 1.1f, PivotZ = -1.0f;         // boom foot, cab-local
@@ -74,14 +70,14 @@ public partial class Excavator : AnimatableBody3D
     private const float DragTime = 0.55f, DragPull = 0.9f;
 
     // ---- state
-    public float Yaw { get; private set; }
     public float CabYaw { get; private set; }
     /// <summary>Cab heading in world yaw (where the arm points), ignoring body tilt.</summary>
     public float CabHeading => Yaw + CabYaw;
+    public override float CameraHeading => CabHeading;
+    public override Vector3 CameraFocus => WorkPoint;
     public float Reach = 5f;
     public float HeightOffset;
     public float Load { get; set; }
-    public float SpeedMs { get; private set; }
     public ExcavatorOp CurrentOp { get; private set; }
     public ScoopPhase Phase { get; private set; }
     /// <summary>Bottom of the bucket in world space (where it cuts and pours).</summary>
@@ -91,30 +87,22 @@ public partial class Excavator : AnimatableBody3D
     public float StickAngle { get; private set; }
     /// <summary>Distance (m) between where the arm was told to put the bucket and where it can.</summary>
     public float ArmError { get; private set; }
-    public float PitchDeg { get; private set; }
-    public float RollDeg { get; private set; }
-    public bool ClimbBlocked { get; private set; }
     public float LastScoop { get; private set; }
     public float LevelHeight => _levelY;
     public bool Pouring { get; private set; }
     public float TotalDug { get; private set; }
     public float TotalDumped { get; private set; }
 
-    private Vector3 _pos;                  // ground-level origin (Y from the fit)
-    private Quaternion _rot = Quaternion.Identity;
-    private float _y;
-    private float _swingVel, _turnVel;
+    private float _swingVel;
     private Vector2 _pin = new(4f, 0f);    // bucket pin relative to the boom foot, in the arm plane (forward, up)
     private Vector2 _pinTarget;
     private float _phaseT, _scoopFloor;
     private bool _levelLatched; private float _levelY;
     private float _tampT; private bool _tampHit;
-    private float _packTimer;
     private float _wantY;
 
-    // test / console input
-    private bool _testInput;
-    private float _tDrive, _tTurn, _tSwing, _tReach;
+    // test / console input (drive / turn are in the base)
+    private float _tSwing, _tReach;
     private ExcavatorOp _holdOp; private float _holdTime, _holdAmount = 1f;
 
     // nodes
@@ -129,48 +117,31 @@ public partial class Excavator : AnimatableBody3D
 
     // ================================================================== setup
 
-    public override void _Ready()
+    protected override void ConfigureEngine(EngineSound e)
     {
-        SyncToPhysics = true;
-        CollisionLayer = PhysicsLayers.Vehicles;
-        CollisionMask = 0;
-        BuildModel();
-        RegisterDebug();
+        e.SetLayers(EngineSound.Load("engine_excavator"), null);
+        e.UnitSize = 18f;
+        EngineIdlePitch = 0.85f; EngineLoadPitch = 1.2f;
     }
 
-    public override void _ExitTree() => Dbg.RemoveOwner(this);
-
-    /// <summary>Put the excavator down at a ground position facing <paramref name="yaw"/> (world yaw, -Z forward at 0).</summary>
-    public void Teleport(Vector3 pos, float yaw)
+    protected override void OnTeleported()
     {
-        _pos = new Vector3(pos.X, 0f, pos.Z);
-        Yaw = yaw;
-        SpeedMs = 0; _turnVel = 0; _swingVel = 0;
-        if (Terrain == null) return;
-        var (y, basis) = FitGround(_pos, Yaw);
-        _y = y;
-        _rot = basis.GetRotationQuaternion();
-        GlobalTransform = new Transform3D(new Basis(_rot), new Vector3(_pos.X, _y, _pos.Z));
-        ResetPhysicsInterpolation();
+        _swingVel = 0;
         Phase = ScoopPhase.Idle;
         UpdateArm(0f, snap: true);
     }
 
     // ================================================================== simulation
 
-    public override void _PhysicsProcess(double delta)
+    protected override void Simulate(float dt)
     {
-        if (Terrain == null) return;
-        float dt = (float)delta;
-
         // ---- inputs
         float drive = 0, turn = 0, swing = 0, reach = 0, raise = 0;
         float dig = 0, dump = 0;
         bool level = false, tamp = false, smooth = false, water = false;
-        if (Active && !_testInput)
+        (drive, turn) = DriveInput();
+        if (Active && !TestInput)
         {
-            drive = GameInput.Axis(GameInput.ExBack, GameInput.ExForward);
-            turn = GameInput.Axis(GameInput.ExTurnLeft, GameInput.ExTurnRight);
             swing = GameInput.Axis(GameInput.ExSwingLeft, GameInput.ExSwingRight);
             reach = GameInput.Axis(GameInput.ExReachIn, GameInput.ExReachOut);
             raise = (GameInput.Held(GameInput.ExRaise) ? 1f : 0f) - (GameInput.Held(GameInput.ExLower) ? 1f : 0f);
@@ -183,9 +154,9 @@ public partial class Excavator : AnimatableBody3D
             if (GameInput.Held(GameInput.BrushBigger)) Spread = Mathf.Min(4f, Spread * (1f + 1.2f * dt));
             if (GameInput.Held(GameInput.BrushSmaller)) Spread = Mathf.Max(0.6f, Spread * (1f - 1.2f * dt));
         }
-        else if (_testInput)
+        else if (TestInput)
         {
-            drive = _tDrive; turn = _tTurn; swing = _tSwing; reach = _tReach;
+            swing = _tSwing; reach = _tReach;
         }
         if (_holdTime > 0f)
         {
@@ -211,126 +182,21 @@ public partial class Excavator : AnimatableBody3D
         _reachOffset = reachOffset;
         UpdateArm(dt, snap: false);
 
-        PackUnderTracks(dt);
         UpdateEffects();
         if (DebugDrawOn) DrawDebug();
+
+        WorkLoad = CurrentOp switch
+        {
+            ExcavatorOp.Dig => Phase == ScoopPhase.Drag ? 1f : 0.7f,
+            ExcavatorOp.Dump or ExcavatorOp.Level or ExcavatorOp.Tamp => 0.6f,
+            ExcavatorOp.Smooth => 0.45f,
+            _ => 0f,
+        };
+        WorkLoad = Mathf.Max(WorkLoad, Mathf.Clamp(Mathf.Abs(_swingVel) / Mathf.DegToRad(SwingRateDeg), 0f, 1f) * 0.6f
+                                       + Mathf.Clamp((_pinTarget - _pin).Length() * 0.3f, 0f, 0.4f));
     }
 
     private float _reachOffset;
-
-    private Vector3 Forward => new(-Mathf.Sin(Yaw), 0f, -Mathf.Cos(Yaw));
-    private Vector3 Right => new(Mathf.Cos(Yaw), 0f, -Mathf.Sin(Yaw));
-
-    private void Drive(float drive, float turn, float dt)
-    {
-        SpeedMs = Mathf.MoveToward(SpeedMs, drive * DriveSpeed, DriveAccel * dt);
-        _turnVel = Mathf.MoveToward(_turnVel, -turn * Mathf.DegToRad(TurnRateDeg), Mathf.DegToRad(TurnRateDeg) * 4f * dt);
-        float newYaw = Yaw + _turnVel * dt;
-
-        var d = Terrain.Data;
-        Vector3 fwd = new(-Mathf.Sin(newYaw), 0f, -Mathf.Cos(newYaw));
-        Vector3 cand = _pos + fwd * SpeedMs * dt;
-        const float margin = 5f;
-        cand.X = Mathf.Clamp(cand.X, d.Origin.X + margin, d.Origin.X + d.SizeX - margin);
-        cand.Z = Mathf.Clamp(cand.Z, d.Origin.Z + margin, d.Origin.Z + d.SizeZ - margin);
-
-        // Climb limit: the slope of the ground just ahead of the leading end of the tracks, over
-        // 1.5 m so small lips and ruts don't count. Downhill is always allowed.
-        ClimbBlocked = false;
-        if (Mathf.Abs(SpeedMs) > 0.01f)
-        {
-            float dir = Mathf.Sign(SpeedMs);
-            float slope = 0f;
-            for (int s = -1; s <= 1; s += 2)
-            {
-                Vector3 nose = cand + fwd * dir * TrackHalfLength + new Vector3(-fwd.Z, 0f, fwd.X) * s * TrackHalfGauge;
-                slope = Mathf.Max(slope, (Terrain.HeightAt(nose + fwd * dir * 1.5f) - Terrain.HeightAt(nose)) / 1.5f);
-            }
-            if (slope > Mathf.Tan(Mathf.DegToRad(ClimbLimitDeg)))
-            {
-                ClimbBlocked = true;
-                SpeedMs = 0f;
-                cand = _pos;
-            }
-        }
-        _pos = cand;
-        Yaw = Mathf.Wrap(newYaw, -Mathf.Pi, Mathf.Pi);
-
-        var (y, basis) = FitGround(_pos, Yaw);
-        float k = 1f - Mathf.Exp(-12f * dt);
-        _y = y > _y + 0.4f ? y : Mathf.Lerp(_y, y, k);
-        _rot = _rot.Slerp(basis.GetRotationQuaternion(), k).Normalized();
-        var b = new Basis(_rot);
-        PitchDeg = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(-b.Z.Y, -1f, 1f)));
-        RollDeg = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(b.X.Y, -1f, 1f)));
-        GlobalTransform = new Transform3D(b, new Vector3(_pos.X, _y, _pos.Z));
-    }
-
-    /// <summary>Rest the tracks on the ground: a plane fitted to six track samples, lifted so none of them sticks through.</summary>
-    private (float y, Basis basis) FitGround(Vector3 pos, float yaw)
-    {
-        Vector3 f = new(-Mathf.Sin(yaw), 0f, -Mathf.Cos(yaw));
-        Vector3 r = new(Mathf.Cos(yaw), 0f, -Mathf.Sin(yaw));
-        float sum = 0, front = 0, back = 0, left = 0, right = 0;
-        Span<float> hs = stackalloc float[6];
-        Span<float> ts = stackalloc float[] { -TrackHalfLength, 0f, TrackHalfLength };
-        int n = 0;
-        for (int s = -1; s <= 1; s += 2)
-        for (int ti = 0; ti < 3; ti++)
-        {
-            float h = Terrain.HeightAt(pos + r * s * TrackHalfGauge + f * ts[ti]);
-            hs[n++] = h;
-            sum += h;
-            if (ti == 2) front += h * 0.5f;
-            if (ti == 0) back += h * 0.5f;
-            if (s < 0) left += h / 3f; else right += h / 3f;
-        }
-        float mean = sum / 6f;
-        float pitch = (front - back) / (2f * TrackHalfLength);
-        float roll = (right - left) / (2f * TrackHalfGauge);
-        float lift = 0f;
-        n = 0;
-        for (int s = -1; s <= 1; s += 2)
-        for (int ti = 0; ti < 3; ti++)
-            lift = Mathf.Max(lift, hs[n++] - (mean + pitch * ts[ti] + roll * s * TrackHalfGauge));
-
-        Vector3 fwd3 = (f + Vector3.Up * pitch).Normalized();
-        Vector3 right3 = (r + Vector3.Up * roll).Normalized();
-        Vector3 backV = -fwd3;
-        Vector3 up = backV.Cross(right3).Normalized();
-        right3 = up.Cross(backV).Normalized();
-        return (mean + lift, new Basis(right3, up, backV));
-    }
-
-    /// <summary>
-    /// How the tracks sit on the ground: the highest point (m) of the ground above the bottom of
-    /// the tracks at six points along them. ~0 = resting on it, &gt; 0 = sunk in, &lt; 0 = floating.
-    /// </summary>
-    public float TrackContact()
-    {
-        var xf = GlobalTransform;
-        float worst = float.NegativeInfinity;
-        for (int s = -1; s <= 1; s += 2)
-        for (int t = -1; t <= 1; t++)
-        {
-            Vector3 p = xf * new Vector3(s * TrackHalfGauge, 0f, t * TrackHalfLength);
-            worst = Mathf.Max(worst, Terrain.HeightAt(p) - p.Y);
-        }
-        return worst;
-    }
-
-    private void PackUnderTracks(float dt)
-    {
-        if (TrackPack <= 0f) return;
-        _packTimer += dt;
-        const float every = 0.15f;
-        if (_packTimer < every) return;
-        _packTimer = 0f;
-        if (Mathf.Abs(SpeedMs) < 0.2f && Mathf.Abs(_turnVel) < 0.1f) return;
-        for (int s = -1; s <= 1; s += 2)
-        for (int t = -1; t <= 1; t += 2)
-            Terrain.Pack(_pos + Right * s * TrackHalfGauge + Forward * t * TrackHalfLength * 0.6f, 0.9f, TrackPack, every, settle: false);
-    }
 
     // ================================================================== tools
 
@@ -369,16 +235,6 @@ public partial class Excavator : AnimatableBody3D
 
     private float Room => Mathf.Max(0f, BucketCapacity - Load) + (UseStockpile && Store != null ? Store.StockRoom : 0f);
     private float Available => Load + (UseStockpile && Store != null ? Store.StockAvailable : 0f);
-
-    private void Warn(string msg)
-    {
-        if (Store != null) Store.Warn(msg);
-    }
-
-    private void Rumble(float weak, float strong, float dur)
-    {
-        if (Active) GameInput.Rumble(weak, strong, dur);
-    }
 
     /// <summary>Runs the held tool; sets the wanted bucket height (_wantY) and curl. Returns how far a scoop pulls the bucket in.</summary>
     private float RunTools(float dig, float dump, bool level, bool tamp, bool smooth, bool water, float dt, out float wantCurl)
@@ -669,36 +525,11 @@ public partial class Excavator : AnimatableBody3D
         DebugDraw.Cross(want, 0.3f, ArmError > 0.05f ? Colors.Red : Colors.Green);
         DebugDraw.Circle(cab * new Vector3(ArmX, 0, 0), cab.Basis.Y, MaxReach, Colors.Yellow, 48);
         DebugDraw.Circle(cab * new Vector3(ArmX, 0, 0), cab.Basis.Y, MinReach, Colors.Yellow, 32);
-        for (int s = -1; s <= 1; s += 2)
-            DebugDraw.Line(_pos + Right * s * TrackHalfGauge + Forward * TrackHalfLength + Vector3.Up * _y,
-                           _pos + Right * s * TrackHalfGauge - Forward * TrackHalfLength + Vector3.Up * _y, ClimbBlocked ? Colors.Red : Colors.Cyan);
     }
 
     // ================================================================== model
 
-    private static StandardMaterial3D Mat(Color c, float rough = 0.6f, float metal = 0f) =>
-        new() { AlbedoColor = c, Roughness = rough, Metallic = metal };
-
-    private static MeshInstance3D Box(Node3D parent, Vector3 size, Vector3 pos, Material m)
-    {
-        var mi = new MeshInstance3D { Mesh = new BoxMesh { Size = size }, MaterialOverride = m, Position = pos };
-        parent.AddChild(mi);
-        return mi;
-    }
-
-    private static MeshInstance3D CylX(Node3D parent, float radius, float length, Vector3 pos, Material m)
-    {
-        var mi = new MeshInstance3D
-        {
-            Mesh = new CylinderMesh { TopRadius = radius, BottomRadius = radius, Height = length, RadialSegments = 16 },
-            MaterialOverride = m,
-            Transform = new Transform3D(new Basis(Vector3.Back, Mathf.Pi / 2f), pos),
-        };
-        parent.AddChild(mi);
-        return mi;
-    }
-
-    private void BuildModel()
+    protected override void BuildModel()
     {
         var yellow = Mat(new Color(0.95f, 0.68f, 0.1f), 0.5f);
         var darkYellow = Mat(new Color(0.75f, 0.52f, 0.08f), 0.6f);
@@ -710,17 +541,7 @@ public partial class Excavator : AnimatableBody3D
 
         // Undercarriage (moves with the body)
         Box(this, new Vector3(1.9f, 0.5f, 2.4f), new Vector3(0, 0.6f, 0), track);
-        for (int s = -1; s <= 1; s += 2)
-        {
-            float x = s * TrackHalfGauge;
-            Box(this, new Vector3(TrackHalfWidth * 2f, TrackHeight, TrackHalfLength * 2f), new Vector3(x, TrackHeight / 2f, 0), track);
-            CylX(this, TrackHeight / 2f, TrackHalfWidth * 2f, new Vector3(x, TrackHeight / 2f, -TrackHalfLength), track);
-            CylX(this, TrackHeight / 2f, TrackHalfWidth * 2f, new Vector3(x, TrackHeight / 2f, TrackHalfLength), track);
-            CylX(this, 0.22f, TrackHalfWidth * 2f + 0.04f, new Vector3(x, TrackHeight / 2f, TrackHalfLength), steel);
-            CylX(this, 0.18f, TrackHalfWidth * 2f + 0.04f, new Vector3(x, TrackHeight / 2f, -TrackHalfLength), steel);
-            for (int k = 0; k < 9; k++)   // grousers along the top run
-                Box(this, new Vector3(TrackHalfWidth * 2f + 0.02f, 0.05f, 0.12f), new Vector3(x, TrackHeight + 0.01f, -TrackHalfLength + 0.2f + k * 0.4f), track);
-        }
+        BuildTracks(TrackHeight, track, steel);
 
         // Upper structure (swings)
         _cab = new Node3D { Name = "Cab", Position = new Vector3(0, TurntableY, 0) };
@@ -847,15 +668,11 @@ public partial class Excavator : AnimatableBody3D
 
     // ================================================================== debug
 
-    private void RegisterDebug()
+    protected override void RegisterDebug()
     {
         void F(string name, string label, Func<float> get, Action<float> set, float min, float max, float step, string help = null) =>
             Dbg.Float($"excavator.{name}", label, get, set, min, max, step, help, this, persist: true);
 
-        F("drive_speed", "Track speed (m/s)", () => DriveSpeed, v => DriveSpeed = v, 0.5f, 15f, 0.25f);
-        F("drive_accel", "Track accel (m/s²)", () => DriveAccel, v => DriveAccel = v, 0.5f, 30f, 0.5f);
-        F("turn_rate", "Turn rate (deg/s)", () => TurnRateDeg, v => TurnRateDeg = v, 5f, 180f, 5f);
-        F("climb_limit", "Climb limit (deg)", () => ClimbLimitDeg, v => ClimbLimitDeg = v, 5f, 60f, 1f, "Steepest slope the tracks will climb.");
         F("swing_rate", "Swing rate (deg/s)", () => SwingRateDeg, v => SwingRateDeg = v, 10f, 360f, 5f);
         F("swing_response", "Swing response", () => SwingResponse, v => SwingResponse = v, 0.5f, 30f, 0.5f, "How fast the swing follows the stick. Lower feels heavier.");
         F("reach_speed", "Reach speed (m/s)", () => ReachSpeed, v => ReachSpeed = v, 0.5f, 10f, 0.25f);
@@ -874,23 +691,19 @@ public partial class Excavator : AnimatableBody3D
         F("tamp_period", "Tamp period (s)", () => TampPeriod, v => TampPeriod = v, 0.15f, 2f, 0.05f);
         F("smooth_rate", "Smooth rate", () => SmoothRate, v => SmoothRate = v, 0.1f, 30f, 0.25f);
         F("water_rate", "Water rate", () => WaterRate, v => WaterRate = v, 0.05f, 5f, 0.05f);
-        F("track_pack", "Track packing", () => TrackPack, v => TrackPack = v, 0f, 5f, 0.1f, "How hard the tracks pack the ground they drive over (0 = off).");
         Dbg.Bool("excavator.use_stockpile", "Bucket ↔ stockpile assist", () => UseStockpile, v => UseStockpile = v,
             "On: a full bucket overflows into the stockpile and dumping keeps pouring from it. Off: you only carry what's in the bucket.", this, persist: true);
         Dbg.Float("excavator.spread", "Bucket spread radius (m)", () => Spread, v => Spread = v, 0.6f, 4f, 0.05f, "D-pad ←/→ in the excavator.", this);
         Dbg.Float("excavator.height", "Carry height offset (m)", () => HeightOffset, v => HeightOffset = v, -3f, 5f, 0.1f, "R1/L1 in the excavator.", this);
         Dbg.Float("excavator.load", "Bucket load (m³)", () => Load, v => Load = Mathf.Clamp(v, 0f, BucketCapacity), 0f, 10f, 0.1f, null, this);
-        Dbg.Bool("excavator.debug_draw", "Excavator debug draw", () => DebugDrawOn, v => DebugDrawOn = v, "Bucket target vs reached, reach circles, tracks (red when the climb limit stops them).", this);
 
-        Dbg.Command("excavator.teleport", "<x> <z> [yaw_deg]", "Put the excavator down here.", a =>
-            Teleport(new Vector3(Dbg.ParseFloat(a[0]), 0, Dbg.ParseFloat(a[1])), a.Length > 2 ? Mathf.DegToRad(Dbg.ParseFloat(a[2])) : Yaw), this);
         Dbg.Command("excavator.input", "<drive> <turn> [swing] [reach]", "Hold fixed stick inputs (-1..1) for tests. excavator.player_control to undo.", a =>
         {
-            _testInput = true;
-            _tDrive = Dbg.ParseFloat(a[0]); _tTurn = a.Length > 1 ? Dbg.ParseFloat(a[1]) : 0f;
+            TestInput = true;
+            TestDrive = Dbg.ParseFloat(a[0]); TestTurn = a.Length > 1 ? Dbg.ParseFloat(a[1]) : 0f;
             _tSwing = a.Length > 2 ? Dbg.ParseFloat(a[2]) : 0f; _tReach = a.Length > 3 ? Dbg.ParseFloat(a[3]) : 0f;
         }, this);
-        Dbg.Action("excavator.player_control", "Give the excavator back to the pad", () => { _testInput = false; _holdTime = 0f; }, null, this);
+        Dbg.Action("excavator.player_control", "Give the excavator back to the pad", () => { TestInput = false; _holdTime = 0f; }, null, this);
         Dbg.Command("excavator.hold", "<dig|dump|level|tamp|smooth|water> <seconds> [amount 0..1]", "Hold a bucket action for a while (works in any mode).", a =>
         {
             if (a.Length < 2 || !Enum.TryParse(a[0], true, out ExcavatorOp op)) { Dbg.Error("usage: excavator.hold <op> <seconds> [amount]"); return; }
@@ -906,7 +719,6 @@ public partial class Excavator : AnimatableBody3D
         Dbg.Command("excavator.fill", "[m3]", "Fill the bucket with free dirt (debug).", a =>
             Load = Mathf.Clamp(a.Length > 0 ? Dbg.ParseFloat(a[0]) : BucketCapacity, 0f, BucketCapacity), this);
 
-        Dbg.Watch("excavator.drive", () => $"{SpeedMs * 3.6f:0.0} km/h  yaw {Mathf.RadToDeg(Yaw):0}°  pitch {PitchDeg:0.0}° roll {RollDeg:0.0}°" + (ClimbBlocked ? "  TOO STEEP" : ""), this);
         Dbg.Watch("excavator.arm", () => $"reach {Reach:0.0} m  swing {Mathf.RadToDeg(CabYaw):0}°  boom {Mathf.RadToDeg(BoomAngle):0}° stick {Mathf.RadToDeg(StickAngle):0}°  off-target {ArmError * 100f:0} cm", this);
         Dbg.Watch("excavator.bucket", () => $"{Load:0.00}/{BucketCapacity:0.0} m³  {CurrentOp}{(CurrentOp == ExcavatorOp.Dig ? " " + Phase : "")}  last scoop {LastScoop:0.00} m³  dug {TotalDug:0.0} dumped {TotalDumped:0.0}", this);
     }

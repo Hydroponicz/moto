@@ -1,4 +1,5 @@
 using Godot;
+using Moto.Audio;
 using Moto.Bike;
 using Moto.Build;
 using Moto.CameraRig;
@@ -8,9 +9,10 @@ using Moto.UI;
 
 namespace Moto.Core;
 
+/// <summary>Ride = on the bike, Build = in a machine or using the brush tools.</summary>
 public enum GameMode { Ride, Build }
-/// <summary>What build mode puts in your hands: the excavator, or the free "god hand" brush tools.</summary>
-public enum BuildTool { Excavator, Brush }
+/// <summary>Where the player is: on the bike, in one of the machines, or using the free "god hand" brush tools.</summary>
+public enum Seat { Bike, Excavator, Dozer, Brush }
 
 /// <summary>
 /// Bootstraps the sandbox world in code: environment, terrain plot, bike, cameras, HUD, and
@@ -24,10 +26,19 @@ public partial class Main : Node3D
     public ChaseCamera ChaseCam { get; private set; }
     public TerraformTool Build { get; private set; }
     public Excavator Excavator { get; private set; }
-    public ExcavatorCamera ExcavatorCam { get; private set; }
-    public BuildTool Tool { get; private set; } = BuildTool.Excavator;
+    public MachineCamera ExcavatorCam { get; private set; }
+    public Bulldozer Dozer { get; private set; }
+    public MachineCamera DozerCam { get; private set; }
     public GameHud Hud { get; private set; }
-    public GameMode Mode { get; private set; } = GameMode.Ride;
+    public Seat Seat { get; private set; } = Seat.Bike;
+    public GameMode Mode => Seat == Seat.Bike ? GameMode.Ride : GameMode.Build;
+    /// <summary>The machine build mode goes back to, and the brush tools return to.</summary>
+    public Seat LastMachine { get; private set; } = Seat.Excavator;
+
+    /// <summary>Distance beyond which getting into a machine brings it over to you.</summary>
+    public float CallDistance = 45f;
+    /// <summary>Hold △ this long to go straight back to the bike.</summary>
+    public float HoldToBike = 0.45f;
 
     private DirectionalLight3D _sun;
     private WorldEnvironment _env;
@@ -61,11 +72,19 @@ public partial class Main : Node3D
 
         Excavator = new Excavator { Name = "Excavator", Terrain = Terrain, Store = Build };
         AddChild(Excavator);
-        Excavator.Teleport(new Vector3(9, 0, 12), 0f);   // parked beside the start pad
-        ExcavatorCam = new ExcavatorCamera { Name = "ExcavatorCam", Target = Excavator, Terrain = Terrain };
+        Excavator.Teleport(ExcavatorHome, 0f);   // parked beside the start pad
+        ExcavatorCam = new MachineCamera { Name = "ExcavatorCam", Prefix = "excavator", Target = Excavator, Terrain = Terrain };
         AddChild(ExcavatorCam);
 
-        Hud = new GameHud { Bike = Bike, Build = Build, Excavator = Excavator, IsBuildMode = () => Mode == GameMode.Build, IsExcavator = () => Tool == BuildTool.Excavator };
+        Dozer = new Bulldozer { Name = "Bulldozer", Terrain = Terrain, Store = Build };
+        AddChild(Dozer);
+        Dozer.Teleport(DozerHome, 0f);
+        DozerCam = new MachineCamera { Name = "DozerCam", Prefix = "dozer", Target = Dozer, Terrain = Terrain, Distance = 13f, PitchDeg = 30f, Side = 0f, FocusBlend = 0.45f };
+        AddChild(DozerCam);
+
+        Bike.AddChild(new BikeEngineSound { Name = "EngineSound", Bike = Bike, IsRunning = () => Seat == Seat.Bike, Position = new Vector3(0, 0.5f, 0) });
+
+        Hud = new GameHud { Bike = Bike, Build = Build, Excavator = Excavator, Dozer = Dozer, CurrentSeat = () => Seat };
         AddChild(Hud);
         Bike.Landed += air => { if (air > 0.8f) Hud.Flash($"{air:0.00}s AIR", 1.2); };
         Bike.Bailed += () => Hud.Flash("BAIL!", 1.4);
@@ -78,85 +97,131 @@ public partial class Main : Node3D
 
     public override void _ExitTree() => Dbg.RemoveOwner(this);
 
+    public static readonly Vector3 ExcavatorHome = new(9, 0, 12), DozerHome = new(-9, 0, 12);
+
+    private double _triangleHeld;
+    private bool _triangleArmed;
+
     public override void _Process(double delta)
     {
-        if (GameInput.Pressed(GameInput.ModeToggle))
-            SetMode(Mode == GameMode.Ride ? GameMode.Build : GameMode.Ride);
-        else if (Mode == GameMode.Build && GameInput.Pressed(GameInput.BuildToolToggle))
-            SetBuildTool(Tool == BuildTool.Excavator ? BuildTool.Brush : BuildTool.Excavator);
+        // △: tap to get into the next vehicle, hold to go straight back to the bike.
+        if (GameInput.Pressed(GameInput.ModeToggle)) { _triangleArmed = true; _triangleHeld = 0; }
+        else if (_triangleArmed && GameInput.Held(GameInput.ModeToggle))
+        {
+            _triangleHeld += delta;
+            if (_triangleHeld >= HoldToBike)
+            {
+                _triangleArmed = false;
+                if (Seat != Seat.Bike) { SetSeat(Seat.Bike); Hud.Flash("BIKE", 0.8); }
+            }
+        }
+        else if (_triangleArmed)
+        {
+            _triangleArmed = false;
+            var next = Seat switch { Seat.Bike => Seat.Excavator, Seat.Excavator => Seat.Dozer, _ => Seat.Bike };
+            SetSeat(next);
+            Hud.Flash(SeatName(next), 0.8);
+        }
+
+        if (GameInput.Pressed(GameInput.BuildToolToggle))
+        {
+            if (Seat is Seat.Excavator or Seat.Dozer) { SetSeat(Seat.Brush); Hud.Flash("BRUSH TOOLS", 0.8); }
+            else if (Seat == Seat.Brush) { SetSeat(LastMachine); Hud.Flash(SeatName(LastMachine), 0.8); }
+        }
     }
 
-    /// <summary>Distance beyond which entering build mode brings the excavator over to the bike.</summary>
-    public float ExcavatorCallDistance = 45f;
+    public static string SeatName(Seat s) => s switch { Seat.Dozer => "BULLDOZER", Seat.Brush => "BRUSH TOOLS", _ => s.ToString().ToUpper() };
 
-    /// <summary>Park the excavator beside the bike, facing the same way.</summary>
-    public void ExcavatorToBike()
+    public TrackedMachine MachineFor(Seat s) => s switch { Seat.Excavator => Excavator, Seat.Dozer => Dozer, _ => null };
+    private MachineCamera CameraFor(Seat s) => s == Seat.Dozer ? DozerCam : ExcavatorCam;
+
+    /// <summary>Where the player is now (the vehicle they're in, or the brush cursor), and which way they face.</summary>
+    private (Vector3 pos, Vector3 fwd) PlayerSpot()
+    {
+        Transform3D xf = Seat switch
+        {
+            Seat.Excavator => Excavator.GlobalTransform,
+            Seat.Dozer => Dozer.GlobalTransform,
+            Seat.Brush => Build.AnchorTransform,
+            _ => Bike.GlobalTransform,
+        };
+        var fwd = -xf.Basis.Z; fwd.Y = 0;
+        return (xf.Origin, fwd.LengthSquared() < 1e-4f ? Vector3.Forward : fwd.Normalized());
+    }
+
+    /// <summary>Park a machine beside a spot, facing the same way (excavator on the right, dozer on the left).</summary>
+    public void Park(TrackedMachine m, Vector3 pos, Vector3 fwd)
+    {
+        var right = new Vector3(-fwd.Z, 0, fwd.X);
+        float side = m == Dozer ? -6.5f : 6.5f;
+        m.Teleport(pos + right * side - fwd * 2f, Mathf.Atan2(-fwd.X, -fwd.Z));
+    }
+
+    /// <summary>Park a machine beside the bike.</summary>
+    public void MachineToBike(TrackedMachine m)
     {
         var xf = Bike.GlobalTransform;
         var fwd = -xf.Basis.Z; fwd.Y = 0;
-        fwd = fwd.LengthSquared() < 1e-4f ? Vector3.Forward : fwd.Normalized();
-        var right = new Vector3(-fwd.Z, 0, fwd.X);
-        Excavator.Teleport(xf.Origin + right * 6f - fwd * 2f, Mathf.Atan2(-fwd.X, -fwd.Z));
+        Park(m, xf.Origin, fwd.LengthSquared() < 1e-4f ? Vector3.Forward : fwd.Normalized());
     }
 
-    public void SetBuildTool(BuildTool tool)
-    {
-        if (Mode == GameMode.Build && tool != Tool)
-        {
-            Tool = tool;
-            EnterBuildTool(fromRide: false);
-        }
-        else Tool = tool;
-    }
+    /// <summary>Kept for the excavator.to_bike command and older scripts.</summary>
+    public void ExcavatorToBike() => MachineToBike(Excavator);
 
-    private void EnterBuildTool(bool fromRide)
+    /// <summary>Put the player on the bike, in a machine, or on the brush tools.</summary>
+    public void SetSeat(Seat seat)
     {
-        if (Tool == BuildTool.Excavator)
-        {
-            Build.SetActive(false);
-            if (fromRide && Excavator.GlobalPosition.DistanceTo(Bike.GlobalPosition) > ExcavatorCallDistance) ExcavatorToBike();
-            Excavator.Active = true;
-            ExcavatorCam.MakeCurrent();
-            ExcavatorCam.Snap();
-        }
-        else
-        {
-            Excavator.Active = false;
-            if (fromRide)
-            {
-                var fwd = -Bike.GlobalTransform.Basis.Z;
-                Build.SetActive(true, Bike.GlobalPosition + new Vector3(fwd.X, 0, fwd.Z).Normalized() * 8f, Mathf.Atan2(-fwd.X, -fwd.Z));
-            }
-            else Build.SetActive(true, Excavator.WorkPoint, Excavator.CabHeading);
-        }
-    }
+        if (seat == Seat) return;
+        var (spot, fwd) = PlayerSpot();
+        var from = Seat;
+        Seat = seat;
+        Excavator.Active = seat == Seat.Excavator;
+        Dozer.Active = seat == Seat.Dozer;
+        if (seat != Seat.Brush) Build.SetActive(false);
 
-    public void SetMode(GameMode mode)
-    {
-        Mode = mode;
-        if (mode == GameMode.Build)
+        if (seat == Seat.Bike)
+        {
+            Bike.PlayerControlled = true;
+            Bike.InBrake = 0f;
+            ChaseCam.MakeCurrent();
+            ChaseCam.Snap();
+            return;
+        }
+
+        if (from == Seat.Bike)
         {
             Bike.PlayerControlled = false;
             Bike.InThrottle = Bike.InBrake = Bike.InRearBrake = Bike.InSteer = Bike.InLeanFwd = Bike.InLeanSide = 0;
             Bike.InBrake = 1f; // park it
-            EnterBuildTool(fromRide: true);
         }
-        else
+
+        if (seat == Seat.Brush)
         {
-            Build.SetActive(false);
-            Excavator.Active = false;
-            Bike.PlayerControlled = true;
-            ChaseCam.MakeCurrent();
-            ChaseCam.Snap();
+            var m = MachineFor(from);
+            if (m != null) Build.SetActive(true, m.CameraFocus, m.CameraHeading);
+            else Build.SetActive(true, spot + fwd * 8f, Mathf.Atan2(-fwd.X, -fwd.Z));
+            return;
         }
+
+        LastMachine = seat;
+        var machine = MachineFor(seat);
+        if (from != Seat.Brush && machine.GlobalPosition.DistanceTo(spot) > CallDistance) Park(machine, spot, fwd);
+        var cam = CameraFor(seat);
+        cam.MakeCurrent();
+        cam.Snap();
     }
 
-    /// <summary>Where debug stamps go: the build cursor or the excavator's bucket, or 6 m ahead of the bike.</summary>
+    /// <summary>Ride = the bike; Build = the last machine you used.</summary>
+    public void SetMode(GameMode mode) => SetSeat(mode == GameMode.Ride ? Seat.Bike : LastMachine);
+
+    /// <summary>Where debug stamps go: the machine's tool, the build cursor, or 6 m ahead of the bike.</summary>
     private Transform3D StampAnchor()
     {
-        if (Mode == GameMode.Build && Tool == BuildTool.Excavator)
+        if (Seat == Seat.Excavator)
             return new Transform3D(Basis.FromEuler(new Vector3(0, Excavator.CabHeading, 0)), Terrain.Snap(Excavator.WorkPoint));
-        if (Mode == GameMode.Build) return Build.AnchorTransform;
+        if (Seat == Seat.Dozer)
+            return new Transform3D(Basis.FromEuler(new Vector3(0, Dozer.Yaw, 0)), Terrain.Snap(Dozer.EdgePoint + Dozer.Forward * 3f));
+        if (Seat == Seat.Brush) return Build.AnchorTransform;
         var xf = Bike.GlobalTransform;
         var fwd = -xf.Basis.Z; fwd.Y = 0; fwd = fwd.Normalized();
         return new Transform3D(Basis.LookingAt(fwd, Vector3.Up), xf.Origin + fwd * 6f);
@@ -200,12 +265,20 @@ public partial class Main : Node3D
 
     private void RegisterDebug()
     {
-        Dbg.Enum("game.mode", "Mode", System.Enum.GetNames<GameMode>(), () => (int)Mode, v => SetMode((GameMode)v), "Ride / Build. Triangle or Tab switches.", this);
-        Dbg.Enum("game.build_tool", "Build tool", System.Enum.GetNames<BuildTool>(), () => (int)Tool, v => SetBuildTool((BuildTool)v),
-            "Excavator, or the free brush tools. L3 or B switches in build mode.", this);
-        Dbg.Float("excavator.call_distance", "Call excavator beyond (m)", () => ExcavatorCallDistance, v => ExcavatorCallDistance = v, 5f, 1000f, 5f,
-            "Entering build mode further than this from the excavator brings it over to the bike.", this, persist: true);
+        Dbg.Enum("game.seat", "Seat", System.Enum.GetNames<Seat>(), () => (int)Seat, v => SetSeat((Seat)v),
+            "Bike, a machine, or the brush tools. △ / Tab cycles bike → excavator → bulldozer, hold △ for the bike; L3 / B toggles the brush tools.", this);
+        Dbg.Enum("game.mode", "Mode", System.Enum.GetNames<GameMode>(), () => (int)Mode, v => SetMode((GameMode)v), "Ride = the bike, Build = the last machine.", this);
+        Dbg.Float("game.call_distance", "Call machines beyond (m)", () => CallDistance, v => CallDistance = v, 5f, 1000f, 5f,
+            "Getting into a machine further away than this brings it over to you.", this, persist: true);
+        Dbg.Float("game.hold_to_bike", "Hold △ for the bike (s)", () => HoldToBike, v => HoldToBike = v, 0.15f, 2f, 0.05f, null, this, persist: true);
         Dbg.Action("excavator.to_bike", "Excavator → bike", ExcavatorToBike, "Park the excavator beside the bike.", this);
+        Dbg.Action("dozer.to_bike", "Bulldozer → bike", () => MachineToBike(Dozer), "Park the bulldozer beside the bike.", this);
+        Dbg.Action("game.machines_home", "Machines → start pad", () => { Excavator.Teleport(ExcavatorHome, 0f); Dozer.Teleport(DozerHome, 0f); }, "Park both machines beside the start pad.", this);
+
+        Dbg.Bool("audio.engines", "Engine sounds", () => EngineSound.Enabled, v => EngineSound.Enabled = v, null, this, persist: true);
+        Dbg.Float("audio.engine_volume", "Engine volume (dB)", () => EngineSound.MasterDb, v => EngineSound.MasterDb = v, -40f, 12f, 1f, "All engines (bike and machines).", this, persist: true);
+        Dbg.Float("audio.master_volume", "Master volume (dB)", () => AudioServer.GetBusVolumeDb(0), v => AudioServer.SetBusVolumeDb(0, v), -60f, 6f, 1f, null, this, persist: true);
+        Dbg.Bool("audio.mute", "Mute", () => AudioServer.IsBusMute(0), v => AudioServer.SetBusMute(0, v), null, this, persist: true);
         Dbg.Float("game.timescale", "Time scale", () => (float)Engine.TimeScale, v => Engine.TimeScale = v, 0.05f, 4f, 0.05f, "Slow-mo for inspecting jumps and crashes.", this);
         Dbg.Bool("game.pause", "Paused", () => GetTree().Paused, v => GetTree().Paused = v, null, this);
         Dbg.Action("game.step", "Step one physics frame", () =>
@@ -260,6 +333,6 @@ public partial class Main : Node3D
         }, "Godot's visible collision shapes (may need shapes to be rebuilt to appear).", this);
 
         Dbg.Watch("game.fps", () => $"{Engine.GetFramesPerSecond():0} fps  {Performance.GetMonitor(Performance.Monitor.TimeProcess) * 1000:0.0} ms cpu  {Performance.GetMonitor(Performance.Monitor.TimePhysicsProcess) * 1000:0.0} ms phys", this);
-        Dbg.Watch("game.mode", () => $"{Mode}  x{Engine.TimeScale:0.##}" + (GetTree().Paused ? "  PAUSED" : ""), this);
+        Dbg.Watch("game.mode", () => $"{Seat}  x{Engine.TimeScale:0.##}" + (GetTree().Paused ? "  PAUSED" : ""), this);
     }
 }

@@ -581,14 +581,15 @@ public partial class DeformableTerrain : Node3D
         const float eps = 1e-4f;
         int mx0 = int.MaxValue, mz0 = int.MaxValue, mx1 = -1, mz1 = -1;
 
+        bool guard = _bladeGuardUntil > Time.GetTicksMsec();
         for (int it = 0; it < SlumpIterations; it++)
         for (int z = z0; z <= z1; z++)
         for (int x = x0; x <= x1; x++)
         {
             int i = Data.Index(x, z);
             bool moved = false;
-            if (x < x1) moved |= Relax(i, i + 1, tanLoose, tanPacked) > eps;
-            if (z < z1) moved |= Relax(i, i + Data.VertsX, tanLoose, tanPacked) > eps;
+            if (x < x1 && !(guard && BladeBlocks(x, z, x + 1, z))) moved |= Relax(i, i + 1, tanLoose, tanPacked) > eps;
+            if (z < z1 && !(guard && BladeBlocks(x, z, x, z + 1))) moved |= Relax(i, i + Data.VertsX, tanLoose, tanPacked) > eps;
             if (moved)
             {
                 mx0 = Math.Min(mx0, x); mz0 = Math.Min(mz0, z);
@@ -608,6 +609,23 @@ public partial class DeformableTerrain : Node3D
             _slumpQuietTime += delta;
             if (_slumpQuietTime > 0.5) _slumpActive = false;
         }
+    }
+
+    // A working blade is a wall on both sides of the strip it cuts: the heap in front can't slump
+    // back through it, and the dirt it's cutting can't slump back onto the floor it has left.
+    private ulong _bladeGuardUntil;
+    private Vector3 _bgMid, _bgF, _bgS;
+    private float _bgHalfW;
+    private const float BladeGuardFront = 0.2f, BladeGuardBack = -0.3f;   // m along from the edge: the strip it cuts
+
+    private bool BladeBlocks(int ax, int az, int bx, int bz)
+    {
+        float wax = Data.Origin.X + ax * CellSize - _bgMid.X, waz = Data.Origin.Z + az * CellSize - _bgMid.Z;
+        float wbx = Data.Origin.X + bx * CellSize - _bgMid.X, wbz = Data.Origin.Z + bz * CellSize - _bgMid.Z;
+        float la = wax * _bgF.X + waz * _bgF.Z, lb = wbx * _bgF.X + wbz * _bgF.Z;
+        if ((la > BladeGuardFront) == (lb > BladeGuardFront) && (la > BladeGuardBack) == (lb > BladeGuardBack)) return false;
+        float ca = Mathf.Abs(wax * _bgS.X + waz * _bgS.Z), cb = Mathf.Abs(wbx * _bgS.X + wbz * _bgS.Z);
+        return Mathf.Min(ca, cb) <= _bgHalfW;
     }
 
     private float Relax(int a, int b, float tanLoose, float tanPacked)
@@ -757,6 +775,207 @@ public partial class DeformableTerrain : Node3D
         RelaxDetail(cdx - rc - 1, cdz - rc - 1, cdx + rc + 1, cdz + rc + 1, c, m);
         MarkDetailDirty(contact, reach + 0.2f);
         return r;
+    }
+
+    // ================================================================== tracks and blades
+
+    public float TrackGrouserPitch = 0.4f;  // m between grouser bars pressed into the soil
+    public float TrackBermWidth = 0.25f;    // displaced soil piles up in this band beside each track
+    public float TrackGrassWear = 0.35f;    // grass worn away per track press
+
+    /// <summary>
+    /// Press one track's footprint (a <paramref name="halfLength"/> × <paramref name="halfWidth"/>
+    /// rectangle along <paramref name="heading"/>) into the fine detail layer. The depth comes
+    /// from the soil, like a tyre's deepest rut, × <paramref name="depthScale"/>; grouser bars,
+    /// fixed in the world along the heading, press deeper. Pressing only ever lowers the surface
+    /// to that depth, so pressing again in the same place does nothing. The displaced soil piles
+    /// up beside the track, so volume is conserved exactly. Also wears grass away. Returns m³ moved.
+    /// </summary>
+    public float ApplyTrack(Vector3 center, Vector3 heading, float halfLength, float halfWidth, float depthScale)
+    {
+        var g = Data.ToGrid(center);
+        float reach = Mathf.Sqrt(halfLength * halfLength + (halfWidth + TrackBermWidth) * (halfWidth + TrackBermWidth));
+        int margin = Mathf.CeilToInt(reach / CellSize) + 3;
+        if (g.X < margin || g.Y < margin || g.X > Data.CellsX - margin || g.Y > Data.CellsZ - margin) return 0f;
+        Vector3 hf = new(heading.X, 0f, heading.Z);
+        hf = hf.LengthSquared() < 1e-4f ? Vector3.Forward : hf.Normalized();
+        Vector3 sf = new(-hf.Z, 0f, hf.X);
+
+        // Base layer: wear grass off where the track runs.
+        if (WheelCompaction && TrackGrassWear > 0f)
+        {
+            int r = Mathf.CeilToInt(reach / CellSize);
+            int gx = Mathf.RoundToInt(g.X), gz = Mathf.RoundToInt(g.Y);
+            for (int z = gz - r; z <= gz + r; z++)
+            for (int x = gx - r; x <= gx + r; x++)
+            {
+                Vector3 rel = Data.VertexWorld(x, z) - center;
+                if (Mathf.Abs(rel.X * hf.X + rel.Z * hf.Z) > halfLength || Mathf.Abs(rel.X * sf.X + rel.Z * sf.Z) > halfWidth + 0.1f) continue;
+                int i = Data.Index(x, z);
+                int dg = StochasticRound(TrackGrassWear * 255f);
+                if (dg > 0 && Data.Grass[i] > 0) Data.Grass[i] = (byte)Math.Max(0, Data.Grass[i] - dg);
+            }
+            MarkDirty(gx - r, gz - r, gx + r, gz + r, false, lazy: true);
+        }
+        if (!DeformEnabled || depthScale <= 0f) return 0f;
+
+        float c = Data.SampleLayer(Data.Compaction, center);
+        float m = Data.SampleLayer(Data.Moisture, center);
+        float gr = Data.SampleLayer(Data.Grass, center);
+        float depth = Mathf.Lerp(Mathf.Lerp(RutMaxLoose, RutMaxPacked, c), RutMaxMud, m) * depthScale * (1f - 0.75f * gr * (1f - m));
+        if (depth < 0.002f) return 0f;
+
+        float dcs = Data.DetailCellSize;
+        var gd = Data.ToDetailGrid(center);
+        int cdx = Mathf.RoundToInt(gd.X), cdz = Mathf.RoundToInt(gd.Y);
+        int rc = Mathf.CeilToInt(reach / dcs) + 1;
+        _berm.Clear();
+        float bermSum = 0f, removed = 0f;
+        float pitch = Mathf.Max(0.1f, TrackGrouserPitch);
+        for (int dz = cdz - rc; dz <= cdz + rc; dz++)
+        for (int dx = cdx - rc; dx <= cdx + rc; dx++)
+        {
+            Vector3 p = Data.DetailVertexXZ(dx, dz);
+            Vector3 rel = p - new Vector3(center.X, 0f, center.Z);
+            float along = rel.Dot(hf), across = Mathf.Abs(rel.Dot(sf));
+            if (Mathf.Abs(along) > halfLength) continue;
+            if (across < halfWidth)
+            {
+                float phase = p.Dot(hf) / pitch;
+                float bar = Mathf.Max(0f, Mathf.Cos((phase - Mathf.Floor(phase)) * Mathf.Tau));
+                bar *= bar;
+                float edge = 1f - 0.35f * Mathf.SmoothStep(0.7f, 1f, across / halfWidth);
+                float end = 1f - 0.4f * Mathf.SmoothStep(0.8f, 1f, Mathf.Abs(along) / halfLength);
+                float target = -depth * (0.7f + 0.6f * bar) * edge * end;
+                float baseH = Data.SampleHeight(p.X, p.Z);
+                target = Mathf.Max(target, Data.Bedrock + 0.01f - baseH);
+                ref float o = ref Data.DRef(dx, dz);
+                if (o > target) { removed += o - target; o = target; }
+            }
+            else if (across < halfWidth + TrackBermWidth)
+            {
+                float u = (across - halfWidth) / TrackBermWidth;
+                float w = 1f - Mathf.Abs(u * 2f - 1f);
+                if (w > 0f) { _berm.Add((dx, dz, w)); bermSum += w; }
+            }
+        }
+        if (removed <= 0f) return 0f;
+        if (bermSum <= 0f) return 0f; // can't happen with a positive berm width; nothing was moved anyway
+        foreach (var (dx, dz, w) in _berm) Data.DRef(dx, dz) += removed * w / bermSum;
+        RelaxDetail(cdx - rc - 1, cdz - rc - 1, cdx + rc + 1, cdz + rc + 1, c, m);
+        MarkDetailDirty(center, reach + 0.3f);
+        return removed * Data.DetailCellArea;
+    }
+
+    /// <summary>
+    /// Dozer blade. The edge runs from <paramref name="left"/> to <paramref name="right"/> (world
+    /// points; their Y is the edge height, so a tilted blade cuts a slope). Ground above the edge
+    /// in a strip under the blade is cut down to it (the blade's hydraulics limit how fast the
+    /// edge itself goes down), loosened, and
+    /// pushed into a heap just ahead of the blade, or behind it when backing up
+    /// (<paramref name="travel"/> &lt; 0). A heap that's already there is above the edge too, so
+    /// it gets cut and carried along as the blade advances, spilling off the ends. Volume is
+    /// conserved exactly. Returns the m³ moved this call and the m³ heaped up in front of the blade.
+    /// </summary>
+    public (float moved, float heap) Blade(Vector3 left, Vector3 right, Vector3 forward, float travel, float depositLength = 1.2f)
+    {
+        Vector3 hf = new(forward.X, 0f, forward.Z);
+        hf = hf.LengthSquared() < 1e-4f ? Vector3.Forward : hf.Normalized();
+        Vector3 span = new(right.X - left.X, 0f, right.Z - left.Z);
+        float halfW = span.Length() * 0.5f;
+        if (halfW < 0.1f) return (0f, 0f);
+        Vector3 sf = span / (2f * halfW);
+        Vector3 mid = (left + right) * 0.5f;
+        mid.Y = 0f;
+        float reach = halfW + depositLength + 1.5f;
+        if (!BrushRange(mid, reach, out int x0, out int z0, out int x1, out int z1)) return (0f, 0f);
+        // Keep the work inside the plot so the deposit always has somewhere to go.
+        if (x0 < 2 || z0 < 2 || x1 > Data.CellsX - 2 || z1 > Data.CellsZ - 2) return (0f, 0f);
+
+        float EdgeY(float acrossSigned) => Mathf.Max(Data.Bedrock, Mathf.Lerp(left.Y, right.Y, Mathf.Clamp((acrossSigned / halfW + 1f) * 0.5f, 0f, 1f)));
+        // Deposit band: ahead of the blade (behind it when backing up), heaviest next to it.
+        float d0 = travel >= 0f ? 0.3f : -0.4f - depositLength;
+        const float spill = 0.25f;
+        float DepositWeight(float along, float across)
+        {
+            if (Mathf.Abs(across) > halfW + spill || along < d0 || along > d0 + depositLength) return 0f;
+            float t = travel >= 0f ? (along - d0) / depositLength : 1f - (along - d0) / depositLength;
+            return (1f - 0.7f * t) * (Mathf.Abs(across) > halfW ? 0.4f : 1f);
+        }
+        double wsum = 0;
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 rel = Data.VertexWorld(x, z) - mid;
+            wsum += DepositWeight(rel.X * hf.X + rel.Z * hf.Z, rel.X * sf.X + rel.Z * sf.Z);
+        }
+        if (wsum <= 0) return (0f, 0f);
+
+        float cutFront = 0.2f + Mathf.Max(travel, 0f), cutBack = -0.3f + Mathf.Min(travel, 0f);
+        bool InCut(float along, float across) => along >= cutBack && along <= cutFront && Mathf.Abs(across) <= halfW;
+        // Anything to cut? Then bake the ruts and track marks into exactly the vertices this
+        // changes (not the whole box: that would bake the fresh marks under the tracks every
+        // tick, and the next press would sink them deeper).
+        bool any = false;
+        for (int z = z0; z <= z1 && !any; z++)
+        for (int x = x0; x <= x1 && !any; x++)
+        {
+            Vector3 rel = Data.VertexWorld(x, z) - mid;
+            float along = rel.X * hf.X + rel.Z * hf.Z, across = rel.X * sf.X + rel.Z * sf.Z;
+            any = InCut(along, across) && Data.Height[Data.Index(x, z)] + 0.02f > EdgeY(across);
+        }
+        if (any)
+        {
+            bool baked = false;
+            for (int z = z0; z <= z1; z++)
+            for (int x = x0; x <= x1; x++)
+            {
+                Vector3 rel = Data.VertexWorld(x, z) - mid;
+                float along = rel.X * hf.X + rel.Z * hf.Z, across = rel.X * sf.X + rel.Z * sf.Z;
+                if (InCut(along, across) || DepositWeight(along, across) > 0f) baked |= Data.BakeDetail(x, z, x, z);
+            }
+            if (baked) MarkDirty(x0, z0, x1, z1, true);
+        }
+
+        double cut = 0;
+        for (int z = z0; z <= z1 && any; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 rel = Data.VertexWorld(x, z) - mid;
+            float along = rel.X * hf.X + rel.Z * hf.Z, across = rel.X * sf.X + rel.Z * sf.Z;
+            if (!InCut(along, across)) continue;
+            int i = Data.Index(x, z);
+            float c = Data.Height[i] - EdgeY(across);
+            if (c <= 0f) continue;
+            Data.Height[i] -= c;
+            cut += c;
+            Loosen(i);
+        }
+
+        double heap = 0;
+        for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Vector3 rel = Data.VertexWorld(x, z) - mid;
+            float along = rel.X * hf.X + rel.Z * hf.Z, across = rel.X * sf.X + rel.Z * sf.Z;
+            int i = Data.Index(x, z);
+            float w = DepositWeight(along, across);
+            if (cut > 0 && w > 0f)
+            {
+                Data.Height[i] += (float)(cut * w / wsum);
+                Loosen(i);
+            }
+            if (along > 0.2f && along < 0.3f + depositLength + 0.6f && Mathf.Abs(across) <= halfW + spill)
+                heap += Mathf.Max(0f, Data.Height[i] - EdgeY(across));
+        }
+        if (cut > 0 || heap > 0)
+        {
+            _bgMid = mid; _bgF = hf; _bgS = sf; _bgHalfW = halfW;
+            _bladeGuardUntil = Time.GetTicksMsec() + 150;
+        }
+        if (cut > 0) Touch(x0, z0, x1, z1);
+        float moved = (float)(cut * Data.CellArea);
+        return (moved, (float)(heap * Data.CellArea));
     }
 
     /// <summary>Collect a round splat of detail vertices (weights) around p into _splat. False if outside the safe area.</summary>
@@ -1131,6 +1350,10 @@ public partial class DeformableTerrain : Node3D
         Soil("mud_repose", "Mud rut wall angle", () => MudReposeDeg, v => MudReposeDeg = v, 5, 85, 1);
         Soil("grip_mud", "Grip: mud", () => MudGrip, v => MudGrip = v, 0.1f, 2f, 0.05f);
         Soil("detail_view_distance", "Rut render distance (m)", () => DetailViewDistance, v => DetailViewDistance = v, 0, 300, 5, "Chunks with ruts closer than this render at 10 cm resolution.");
+        Soil("track_grouser_pitch", "Track grouser spacing (m)", () => TrackGrouserPitch, v => TrackGrouserPitch = v, 0.1f, 1f, 0.02f, "Spacing of the bars machine tracks press into the soil.");
+        Soil("track_berm_width", "Track berm width (m)", () => TrackBermWidth, v => TrackBermWidth = v, 0.05f, 0.8f, 0.01f, "Soil squeezed out by a track piles up in this band beside it.");
+        Soil("track_grass_wear", "Track grass wear", () => TrackGrassWear, v => TrackGrassWear = v, 0f, 1f, 0.05f, "Grass worn away each time a track presses (0..1).");
+
         Dbg.Action("terrain.bake_ruts", "Bake ruts into terrain", () => { Data.BakeDetail(0, 0, Data.CellsX, Data.CellsZ); MarkAllDirty(); },
             "Move all rut/berm detail into the 0.5 m terrain (volume kept; fine shape lost).", this);
         Dbg.Command("terrain.wet", "[radius] [amount 0..1]", "Soak the ground at the build cursor / ahead of the bike (mud).", a =>
